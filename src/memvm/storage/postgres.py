@@ -8,7 +8,6 @@ import queue
 import re
 import secrets
 import uuid
-from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -559,31 +558,232 @@ class PostgresRepository:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _quarantine_rules_and_descendants(
-        cur: Any,
-        tenant_id: str,
-        root_rows: list[tuple[str, int, str]],
+    def _discover_superseded_closure(
+        cur: Any, tenant_id: str, source_id: str, revision: int
+    ) -> list[dict[str, Any]]:
+        """Discover superseded roots + all live transitive descendants without taking row locks."""
+        cur.execute(
+            """
+            WITH RECURSIVE closure (
+                rule_id, version, source_id, parent_rule_id, parent_version, is_root
+            ) AS (
+                SELECT rv.rule_id, rv.version, rv.source_id,
+                       rv.parent_rule_id, rv.parent_version, TRUE
+                FROM rule_versions rv
+                WHERE rv.tenant_id = %s
+                  AND rv.source_id = %s
+                  AND rv.state IN ('SHADOW', 'ACTIVE')
+                  AND rv.source_revision < %s
+                UNION
+                SELECT child.rule_id, child.version, child.source_id,
+                       child.parent_rule_id, child.parent_version, FALSE
+                FROM rule_versions child
+                JOIN closure c
+                  ON child.tenant_id = %s
+                 AND child.parent_rule_id = c.rule_id
+                 AND child.parent_version = c.version
+                WHERE child.state IN ('SHADOW', 'ACTIVE')
+            )
+            SELECT rule_id, version, source_id, parent_rule_id, parent_version, is_root
+            FROM closure
+            ORDER BY rule_id ASC, version ASC
+            """,
+            (tenant_id, source_id, revision, tenant_id),
+        )
+        return cur.fetchall()
+
+    @staticmethod
+    def _discover_rule_closure(
+        cur: Any, tenant_id: str, rule_id: str, version: int
+    ) -> list[dict[str, Any]]:
+        """Discover a target live rule + all live transitive descendants without taking row locks."""
+        cur.execute(
+            """
+            WITH RECURSIVE closure (
+                rule_id, version, source_id, parent_rule_id, parent_version, is_root
+            ) AS (
+                SELECT rv.rule_id, rv.version, rv.source_id,
+                       rv.parent_rule_id, rv.parent_version, TRUE
+                FROM rule_versions rv
+                WHERE rv.tenant_id = %s
+                  AND rv.rule_id = %s
+                  AND rv.version = %s
+                  AND rv.state IN ('SHADOW', 'ACTIVE')
+                UNION
+                SELECT child.rule_id, child.version, child.source_id,
+                       child.parent_rule_id, child.parent_version, FALSE
+                FROM rule_versions child
+                JOIN closure c
+                  ON child.tenant_id = %s
+                 AND child.parent_rule_id = c.rule_id
+                 AND child.parent_version = c.version
+                WHERE child.state IN ('SHADOW', 'ACTIVE')
+            )
+            SELECT rule_id, version, source_id, parent_rule_id, parent_version, is_root
+            FROM closure
+            ORDER BY rule_id ASC, version ASC
+            """,
+            (tenant_id, rule_id, version, tenant_id),
+        )
+        return cur.fetchall()
+
+    @staticmethod
+    def _discover_expired_closure(
+        cur: Any, tenant_id: str, now_utc: datetime, source_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Discover expired live rules + all live transitive descendants without taking row locks."""
+        if source_id is None:
+            cur.execute(
+                """
+                WITH RECURSIVE closure (
+                    rule_id, version, source_id, parent_rule_id, parent_version, is_root
+                ) AS (
+                    SELECT rv.rule_id, rv.version, rv.source_id,
+                           rv.parent_rule_id, rv.parent_version, TRUE
+                    FROM rule_versions rv
+                    JOIN source_revisions sr
+                      ON sr.tenant_id = rv.tenant_id
+                     AND sr.source_id = rv.source_id
+                     AND sr.revision = rv.source_revision
+                    WHERE rv.tenant_id = %s
+                      AND rv.state IN ('SHADOW', 'ACTIVE')
+                      AND sr.valid_until <= %s
+                    UNION
+                    SELECT child.rule_id, child.version, child.source_id,
+                           child.parent_rule_id, child.parent_version, FALSE
+                    FROM rule_versions child
+                    JOIN closure c
+                      ON child.tenant_id = %s
+                     AND child.parent_rule_id = c.rule_id
+                     AND child.parent_version = c.version
+                    WHERE child.state IN ('SHADOW', 'ACTIVE')
+                )
+                SELECT rule_id, version, source_id, parent_rule_id, parent_version, is_root
+                FROM closure
+                ORDER BY rule_id ASC, version ASC
+                """,
+                (tenant_id, now_utc, tenant_id),
+            )
+        else:
+            cur.execute(
+                """
+                WITH RECURSIVE closure (
+                    rule_id, version, source_id, parent_rule_id, parent_version, is_root
+                ) AS (
+                    SELECT rv.rule_id, rv.version, rv.source_id,
+                           rv.parent_rule_id, rv.parent_version, TRUE
+                    FROM rule_versions rv
+                    JOIN source_revisions sr
+                      ON sr.tenant_id = rv.tenant_id
+                     AND sr.source_id = rv.source_id
+                     AND sr.revision = rv.source_revision
+                    WHERE rv.tenant_id = %s
+                      AND rv.source_id = %s
+                      AND rv.state IN ('SHADOW', 'ACTIVE')
+                      AND sr.valid_until <= %s
+                    UNION
+                    SELECT child.rule_id, child.version, child.source_id,
+                           child.parent_rule_id, child.parent_version, FALSE
+                    FROM rule_versions child
+                    JOIN closure c
+                      ON child.tenant_id = %s
+                     AND child.parent_rule_id = c.rule_id
+                     AND child.parent_version = c.version
+                    WHERE child.state IN ('SHADOW', 'ACTIVE')
+                )
+                SELECT rule_id, version, source_id, parent_rule_id, parent_version, is_root
+                FROM closure
+                ORDER BY rule_id ASC, version ASC
+                """,
+                (tenant_id, source_id, now_utc, tenant_id),
+            )
+        return cur.fetchall()
+
+    @staticmethod
+    def _build_closure_metadata(
+        rows: list[dict[str, Any]],
         *,
         root_reason: str,
         root_review_id: str,
         reviewer_id: str,
+    ) -> dict[tuple[str, int], tuple[str, str, str]]:
+        """Map each (rule_id, version) in a discovered closure to (reason, review_id, reviewer_id)."""
+        meta: dict[tuple[str, int], tuple[bool, str, str, str]] = {}
+        for row in rows:
+            key = (row["rule_id"], int(row["version"]))
+            is_root = bool(row.get("is_root", False))
+            if is_root:
+                reason = root_reason
+                review_id = root_review_id
+            else:
+                reason = "PARENT_RULE_QUARANTINED"
+                p_id = row.get("parent_rule_id")
+                p_ver = row.get("parent_version")
+                review_id = bound_identifier(f"system:parent-drift:{p_id}:v{p_ver}", 128)
+            existing = meta.get(key)
+            if existing is None or (is_root and not existing[0]):
+                meta[key] = (is_root, reason, review_id, reviewer_id)
+        return {k: (reason, rev_id, revr_id) for k, (_, reason, rev_id, revr_id) in meta.items()}
+
+    @staticmethod
+    def _lock_source_pointers_asc(
+        cur: Any, tenant_id: str, source_ids: set[str]
+    ) -> dict[str, int | None]:
+        """Acquire FOR UPDATE locks on source_pointers in strictly ascending source_id order."""
+        locked: dict[str, int | None] = {}
+        for sid in sorted(source_ids):
+            cur.execute(
+                """
+                SELECT current_revision
+                FROM source_pointers
+                WHERE tenant_id = %s AND source_id = %s
+                FOR UPDATE
+                """,
+                (tenant_id, sid),
+            )
+            prow = cur.fetchone()
+            locked[sid] = None if prow is None else prow["current_revision"]
+        return locked
+
+    @staticmethod
+    def _lock_and_quarantine_closure(
+        cur: Any,
+        tenant_id: str,
+        metadata_by_key: dict[tuple[str, int], tuple[str, str, str]],
+        *,
         now_utc: datetime,
     ) -> list[dict[str, Any]]:
-        quarantined: list[dict[str, Any]] = []
-        seen: set[tuple[str, int]] = set()
-        queue_rules: deque[tuple[str, int]] = deque()
+        """Lock all candidate + descendant rule_versions in ONE strictly ascending pass and quarantine."""
+        if not metadata_by_key:
+            return []
+        sorted_keys = sorted(metadata_by_key.keys())
+        rule_ids = [r_id for r_id, _ in sorted_keys]
+        versions = [r_ver for _, r_ver in sorted_keys]
 
-        def _quarantine_one(
-            rule_id: str,
-            version: int,
-            from_state: str,
-            reason: str,
-            review_id: str,
-        ) -> None:
-            key = (rule_id, version)
-            if key in seen:
-                return
-            seen.add(key)
+        cur.execute(
+            """
+            SELECT rule_id, version, state
+            FROM rule_versions
+            WHERE tenant_id = %s
+              AND (rule_id, version) IN (
+                  SELECT u.rule_id, u.version
+                  FROM UNNEST(%s::text[], %s::bigint[]) AS u(rule_id, version)
+              )
+              AND state IN ('SHADOW', 'ACTIVE')
+            ORDER BY rule_id ASC, version ASC
+            FOR UPDATE
+            """,
+            (tenant_id, rule_ids, versions),
+        )
+        locked_rows = cur.fetchall()
+
+        quarantined: list[dict[str, Any]] = []
+        for row in locked_rows:
+            rule_id = row["rule_id"]
+            version = int(row["version"])
+            from_state = row["state"]
+            reason, review_id, reviewer_id = metadata_by_key[(rule_id, version)]
+
             cur.execute(
                 """
                 UPDATE rule_versions
@@ -637,38 +837,6 @@ class PostgresRepository:
                     "transition_id": transition_id,
                 }
             )
-            queue_rules.append(key)
-
-        for r_id, r_ver, r_state in sorted(root_rows, key=lambda item: (item[0], item[1])):
-            _quarantine_one(r_id, r_ver, r_state, root_reason, root_review_id)
-
-        while queue_rules:
-            parent_rule_id, parent_version = queue_rules.popleft()
-            cur.execute(
-                """
-                SELECT rule_id, version, state
-                FROM rule_versions
-                WHERE tenant_id = %s
-                  AND parent_rule_id = %s
-                  AND parent_version = %s
-                  AND state IN ('SHADOW', 'ACTIVE')
-                ORDER BY rule_id ASC, version ASC
-                FOR UPDATE
-                """,
-                (tenant_id, parent_rule_id, parent_version),
-            )
-            child_rows = cur.fetchall()
-            for child in child_rows:
-                _quarantine_one(
-                    child["rule_id"],
-                    child["version"],
-                    child["state"],
-                    "PARENT_RULE_QUARANTINED",
-                    bound_identifier(
-                        f"system:parent-drift:{parent_rule_id}:v{parent_version}", 128
-                    ),
-                )
-
         return quarantined
 
     @staticmethod
@@ -816,7 +984,7 @@ class PostgresRepository:
         metadata_json = canonical_json(req.metadata.model_dump(mode="python"))
 
         with self._write_tx() as (_, cur):
-            # Step 1: Race-safe pointer creation + exclusive row lock on source_pointers
+            # Step 1: Race-safe pointer creation (holds lock only on brand-new row)
             cur.execute(
                 """
                 INSERT INTO source_pointers (
@@ -828,16 +996,17 @@ class PostgresRepository:
             )
             inserted_pointer = cur.rowcount == 1
 
-            cur.execute(
-                """
-                SELECT current_revision
-                FROM source_pointers
-                WHERE tenant_id = %s AND source_id = %s
-                FOR UPDATE
-                """,
-                (tenant_id, source_id),
-            )
-            ptr_row = cur.fetchone()
+            # Step 2: Discover candidate + descendant closure unlocked to find all involved sources
+            involved_sources: set[str] = {source_id}
+            if not inserted_pointer:
+                pre_closure = self._discover_superseded_closure(
+                    cur, tenant_id, source_id, req.revision
+                )
+                involved_sources.update(row["source_id"] for row in pre_closure)
+
+            # Step 3: Lock all involved source_pointers in strictly ascending source_id order
+            locked_ptrs = self._lock_source_pointers_asc(cur, tenant_id, involved_sources)
+            current_rev = locked_ptrs.get(source_id)
 
             cur.execute(
                 """
@@ -862,10 +1031,10 @@ class PostgresRepository:
                 )
 
             if not inserted_pointer:
-                if ptr_row is not None and req.revision <= ptr_row["current_revision"]:
+                if current_rev is not None and req.revision <= current_rev:
                     raise ConflictError(
                         "NON_MONOTONIC_REVISION",
-                        f"Source {source_id!r} revision {req.revision} must exceed current revision {ptr_row['current_revision']}",
+                        f"Source {source_id!r} revision {req.revision} must exceed current revision {current_rev}",
                     )
                 cur.execute(
                     """
@@ -896,33 +1065,24 @@ class PostgresRepository:
                 ),
             )
 
-            # Step 2: Lock superseded rule_versions strictly AFTER source_pointers, ascending
-            cur.execute(
-                """
-                SELECT rule_id, version, state
-                FROM rule_versions
-                WHERE tenant_id = %s
-                  AND source_id = %s
-                  AND state IN ('SHADOW', 'ACTIVE')
-                  AND source_revision < %s
-                ORDER BY rule_id ASC, version ASC
-                FOR UPDATE
-                """,
-                (tenant_id, source_id, req.revision),
-            )
-            superseded_rows = cur.fetchall()
-
-            quarantined_rules = self._quarantine_rules_and_descendants(
-                cur,
-                tenant_id,
-                [(r["rule_id"], r["version"], r["state"]) for r in superseded_rows],
-                root_reason="SOURCE_REVISION_SUPERSEDED",
-                root_review_id=bound_identifier(
-                    f"system:source-drift:{source_id}:r{req.revision}", 128
-                ),
-                reviewer_id="system:drift",
-                now_utc=now_utc,
-            )
+            # Step 4: Re-read authoritative closure under source_pointers lock, then lock ALL
+            #         candidate + descendant rule_versions in ONE strictly ascending pass
+            quarantined_rules: list[dict[str, Any]] = []
+            if not inserted_pointer:
+                closure_rows = self._discover_superseded_closure(
+                    cur, tenant_id, source_id, req.revision
+                )
+                metadata_by_key = self._build_closure_metadata(
+                    closure_rows,
+                    root_reason="SOURCE_REVISION_SUPERSEDED",
+                    root_review_id=bound_identifier(
+                        f"system:source-drift:{source_id}:r{req.revision}", 128
+                    ),
+                    reviewer_id="system:drift",
+                )
+                quarantined_rules = self._lock_and_quarantine_closure(
+                    cur, tenant_id, metadata_by_key, now_utc=now_utc
+                )
 
             created_record = SourceRevisionRecord(
                 tenant_id=tenant_id,
@@ -2894,86 +3054,80 @@ class PostgresRepository:
                 if effects.pawl_certificate is not None:
                     self._insert_pawl_certificate_in_tx(cur, tenant_id, effects.pawl_certificate)
 
-                if effects.system_quarantine_rule is not None:
-                    sq = effects.system_quarantine_rule
-                    r_id = sq["rule_id"]
-                    r_ver = int(sq["version"])
-                    cur.execute(
-                        """
-                        SELECT rule_id, version, state
-                        FROM rule_versions
-                        WHERE tenant_id = %s
-                          AND rule_id = %s
-                          AND version = %s
-                          AND state IN ('SHADOW', 'ACTIVE')
-                        FOR UPDATE
-                        """,
-                        (tenant_id, r_id, r_ver),
-                    )
-                    target = cur.fetchone()
-                    if target is not None:
-                        self._quarantine_rules_and_descendants(
-                            cur,
-                            tenant_id,
-                            [(target["rule_id"], target["version"], target["state"])],
-                            root_reason=str(sq.get("reason", "PAWL_CERTIFIED_RETIRE")),
-                            root_review_id=str(sq.get("review_id", f"system:worker:{job_id}")),
-                            reviewer_id=str(sq.get("reviewer_id", "system:worker")),
-                            now_utc=now_utc,
+                has_sys_q = effects.system_quarantine_rule is not None
+                has_exp_q = (
+                    effects.quarantine_expired_source_id is not None
+                    or effects.quarantine_expired_all
+                )
+                if has_sys_q or has_exp_q:
+                    sweep_source_id: str | None = None
+                    if has_exp_q:
+                        sweep_all = (
+                            effects.quarantine_expired_all
+                            or effects.quarantine_expired_source_id == "*"
+                        )
+                        sweep_source_id = (
+                            None if sweep_all else effects.quarantine_expired_source_id
                         )
 
-                if effects.quarantine_expired_source_id is not None or effects.quarantine_expired_all:
-                    sweep_all = (
-                        effects.quarantine_expired_all
-                        or effects.quarantine_expired_source_id == "*"
-                    )
-                    if sweep_all:
-                        cur.execute(
-                            """
-                            SELECT rv.rule_id, rv.version, rv.state
-                            FROM rule_versions rv
-                            JOIN source_revisions sr
-                              ON sr.tenant_id = rv.tenant_id
-                             AND sr.source_id = rv.source_id
-                             AND sr.revision = rv.source_revision
-                            WHERE rv.tenant_id = %s
-                              AND rv.state IN ('SHADOW', 'ACTIVE')
-                              AND sr.valid_until <= %s
-                            ORDER BY rv.rule_id ASC, rv.version ASC
-                            FOR UPDATE OF rv
-                            """,
-                            (tenant_id, now_utc),
+                    # Step 1: Discover candidate + descendant closures unlocked
+                    pre_rows: list[dict[str, Any]] = []
+                    if has_sys_q:
+                        assert effects.system_quarantine_rule is not None
+                        sq = effects.system_quarantine_rule
+                        pre_rows.extend(
+                            self._discover_rule_closure(
+                                cur, tenant_id, sq["rule_id"], int(sq["version"])
+                            )
                         )
-                    else:
-                        cur.execute(
-                            """
-                            SELECT rv.rule_id, rv.version, rv.state
-                            FROM rule_versions rv
-                            JOIN source_revisions sr
-                              ON sr.tenant_id = rv.tenant_id
-                             AND sr.source_id = rv.source_id
-                             AND sr.revision = rv.source_revision
-                            WHERE rv.tenant_id = %s
-                              AND rv.source_id = %s
-                              AND rv.state IN ('SHADOW', 'ACTIVE')
-                              AND sr.valid_until <= %s
-                            ORDER BY rv.rule_id ASC, rv.version ASC
-                            FOR UPDATE OF rv
-                            """,
-                            (tenant_id, effects.quarantine_expired_source_id, now_utc),
+                    if has_exp_q:
+                        pre_rows.extend(
+                            self._discover_expired_closure(
+                                cur, tenant_id, now_utc, source_id=sweep_source_id
+                            )
                         )
-                    exp_rows = cur.fetchall()
-                    if exp_rows:
-                        self._quarantine_rules_and_descendants(
-                            cur,
-                            tenant_id,
-                            [(r["rule_id"], r["version"], r["state"]) for r in exp_rows],
-                            root_reason="SOURCE_EXPIRED",
-                            root_review_id=bound_identifier(
-                                f"system:drift-probe:{job_id}", 128
-                            ),
-                            reviewer_id="system:worker",
-                            now_utc=now_utc,
+
+                    if pre_rows:
+                        # Step 2: Acquire ALL involved source_pointers locks ascending
+                        involved_sources = {r["source_id"] for r in pre_rows}
+                        self._lock_source_pointers_asc(cur, tenant_id, involved_sources)
+
+                        # Step 3: Re-read authoritative closure under source_pointers locks
+                        metadata_by_key: dict[tuple[str, int], tuple[str, str, str]] = {}
+                        if has_sys_q:
+                            assert effects.system_quarantine_rule is not None
+                            sq = effects.system_quarantine_rule
+                            sys_rows = self._discover_rule_closure(
+                                cur, tenant_id, sq["rule_id"], int(sq["version"])
+                            )
+                            metadata_by_key.update(
+                                self._build_closure_metadata(
+                                    sys_rows,
+                                    root_reason=str(sq.get("reason", "PAWL_CERTIFIED_RETIRE")),
+                                    root_review_id=str(
+                                        sq.get("review_id", f"system:worker:{job_id}")
+                                    ),
+                                    reviewer_id=str(sq.get("reviewer_id", "system:worker")),
+                                )
+                            )
+                        if has_exp_q:
+                            exp_rows = self._discover_expired_closure(
+                                cur, tenant_id, now_utc, source_id=sweep_source_id
+                            )
+                            exp_meta = self._build_closure_metadata(
+                                exp_rows,
+                                root_reason="SOURCE_EXPIRED",
+                                root_review_id=bound_identifier(
+                                    f"system:drift-probe:{job_id}", 128
+                                ),
+                                reviewer_id="system:worker",
+                            )
+                            for key, val in exp_meta.items():
+                                metadata_by_key.setdefault(key, val)
+
+                        # Step 4: Lock ALL rule_versions in ONE strictly ascending pass
+                        self._lock_and_quarantine_closure(
+                            cur, tenant_id, metadata_by_key, now_utc=now_utc
                         )
 
                 return True

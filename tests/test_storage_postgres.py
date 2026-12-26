@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import re
 import sys
 import unittest
@@ -9,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Self
+from unittest import mock
 
 from memvm.core.canonical import canonical_json, sha256_digest
 from memvm.core.errors import (
@@ -28,6 +31,7 @@ from memvm.core.models import (
     SourcePublishRequest,
     TransitionRequest,
 )
+from memvm.storage import postgres as postgres_module
 from memvm.storage.postgres import PostgresRepository
 from memvm.storage.protocol import (
     JobEffectBatch,
@@ -242,7 +246,33 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
 
     def test_lazy_import_and_protocol_conformance(self) -> None:
-        self.assertNotIn("psycopg", sys.modules)
+        # 1) Verify via AST that memvm.storage.postgres has ZERO eager top-level psycopg imports
+        tree = ast.parse(inspect.getsource(postgres_module))
+        eager_imports: list[str] = []
+
+        def _scan_eager(stmts: list[ast.stmt]) -> None:
+            for node in stmts:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(node, ast.Import):
+                    eager_imports.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                    eager_imports.append(node.module)
+                for field_name in ("body", "orelse", "finalbody"):
+                    child = getattr(node, field_name, None)
+                    if isinstance(child, list):
+                        _scan_eager(child)
+                handlers = getattr(node, "handlers", None)
+                if isinstance(handlers, list):
+                    for handler in handlers:
+                        _scan_eager(handler.body)
+
+        _scan_eager(tree.body)
+        self.assertFalse(
+            any(mod == "psycopg" or mod.startswith("psycopg.") for mod in eager_imports),
+            msg=f"Unexpected top-level psycopg import(s): {eager_imports}",
+        )
+
         with self.assertRaises(ValueError):
             PostgresRepository()
 
@@ -253,11 +283,12 @@ class TestPostgresStorageContract(unittest.TestCase):
         repo.close()
         self.assertFalse(conn.closed)
 
-        # Opening a real dsn only attempts to import psycopg lazily on first DB call
-        dsn_repo = PostgresRepository(dsn="postgresql://user:pass@localhost:5432/memvm")
-        self.assertNotIn("psycopg", sys.modules)
-        with self.assertRaises(ImportError):
-            dsn_repo.apply_migrations()
+        # 2) Isolate missing-driver behavior so test passes identically whether or not
+        #    psycopg is installed or already imported in sys.modules (e.g. PG17 CI job)
+        with mock.patch.dict(sys.modules, {"psycopg": None, "psycopg.rows": None}):
+            dsn_repo = PostgresRepository(dsn="postgresql://user:pass@localhost:5432/memvm")
+            with self.assertRaises(ImportError):
+                dsn_repo.apply_migrations()
 
     def test_apply_migrations_loads_packaged_postgres_ddl_and_commits(self) -> None:
         conn = RecordingConnection()
@@ -272,32 +303,53 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertIsNone(params)
 
     def test_publish_source_locks_pointer_before_rules(self) -> None:
+        closure_rows = [
+            {
+                "rule_id": "r-child",
+                "version": 1,
+                "source_id": "child-src",
+                "parent_rule_id": "r-parent",
+                "parent_version": 1,
+                "is_root": False,
+            },
+            {
+                "rule_id": "r-parent",
+                "version": 1,
+                "source_id": "large-amount",
+                "parent_rule_id": None,
+                "parent_version": None,
+                "is_root": True,
+            },
+        ]
         conn = RecordingConnection(
             responses=[
                 # 1. INSERT INTO source_pointers ... ON CONFLICT DO NOTHING (existing pointer -> 0)
                 _QueuedResponse(rowcount=0),
-                # 2. SELECT current_revision FROM source_pointers ... FOR UPDATE
+                # 2. Unlocked WITH RECURSIVE discovery of superseded roots + descendants
+                _QueuedResponse(rows=closure_rows),
+                # 3. Lock source_pointers ascending: 'child-src' FIRST, then 'large-amount'
                 _QueuedResponse(rows=[{"current_revision": 1}]),
-                # 3. SELECT * FROM source_revisions ... (rev 2 not yet present)
+                _QueuedResponse(rows=[{"current_revision": 1}]),
+                # 4. SELECT * FROM source_revisions ... (rev 2 not yet present)
                 _QueuedResponse(rows=[]),
-                # 4. UPDATE source_pointers ...
+                # 5. UPDATE source_pointers ...
                 _QueuedResponse(rowcount=1),
-                # 5. INSERT INTO source_revisions ...
+                # 6. INSERT INTO source_revisions ...
                 _QueuedResponse(rowcount=1),
-                # 6. SELECT rule_id, version, state FROM rule_versions ... FOR UPDATE (1 superseded)
-                _QueuedResponse(rows=[{"rule_id": "r-parent", "version": 1, "state": "ACTIVE"}]),
-                # 7. UPDATE rule_versions SET state='QUARANTINED' (r-parent)
+                # 7. Authoritative unlocked WITH RECURSIVE closure discovery under source lock
+                _QueuedResponse(rows=closure_rows),
+                # 8. Single ascending FOR UPDATE pass locking ('r-child', 1) then ('r-parent', 1)
+                _QueuedResponse(
+                    rows=[
+                        {"rule_id": "r-child", "version": 1, "state": "SHADOW"},
+                        {"rule_id": "r-parent", "version": 1, "state": "ACTIVE"},
+                    ]
+                ),
+                # 9-12. UPDATE rule_versions + INSERT rule_transitions for r-child, then r-parent
                 _QueuedResponse(rowcount=1),
-                # 8. INSERT INTO rule_transitions (r-parent)
                 _QueuedResponse(rowcount=1),
-                # 9. SELECT children of r-parent ... FOR UPDATE (1 child)
-                _QueuedResponse(rows=[{"rule_id": "r-child", "version": 1, "state": "SHADOW"}]),
-                # 10. UPDATE rule_versions SET state='QUARANTINED' (r-child)
                 _QueuedResponse(rowcount=1),
-                # 11. INSERT INTO rule_transitions (r-child)
                 _QueuedResponse(rowcount=1),
-                # 12. SELECT children of r-child ... FOR UPDATE (none)
-                _QueuedResponse(rows=[]),
             ]
         )
         repo = PostgresRepository(connection_factory=lambda: conn)
@@ -313,8 +365,8 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertEqual(
             [(q["rule_id"], q["version"], q["reason"]) for q in res.quarantined_rules],
             [
-                ("r-parent", 1, "SOURCE_REVISION_SUPERSEDED"),
                 ("r-child", 1, "PARENT_RULE_QUARANTINED"),
+                ("r-parent", 1, "SOURCE_REVISION_SUPERSEDED"),
             ],
         )
         self.assertEqual(conn.commits, 1)
@@ -326,20 +378,22 @@ class TestPostgresStorageContract(unittest.TestCase):
             for i, s in enumerate(stmts)
             if "INSERT INTO source_pointers" in s and "ON CONFLICT" in s and "DO NOTHING" in s
         )
-        lock_ptr_idx = next(
-            i
-            for i, s in enumerate(stmts)
-            if "FROM source_pointers" in s and "FOR UPDATE" in s
-        )
-        lock_rules_idx = next(
-            i
-            for i, s in enumerate(stmts)
-            if "FROM rule_versions" in s
-            and "ORDER BY rule_id ASC, version ASC" in s
-            and "FOR UPDATE" in s
-        )
-        self.assertLess(insert_ptr_idx, lock_ptr_idx)
-        self.assertLess(lock_ptr_idx, lock_rules_idx)
+        ptr_lock_entries = [
+            (i, params)
+            for i, (sql, params) in enumerate(conn.executed)
+            if "FROM source_pointers" in sql and "FOR UPDATE" in sql
+        ]
+        rv_lock_entries = [
+            (i, sql, params)
+            for i, (sql, params) in enumerate(conn.executed)
+            if "FROM rule_versions" in sql and "FOR UPDATE" in sql
+        ]
+        # Pointer insert -> ascending source_pointers FOR UPDATE -> single ascending rule_versions FOR UPDATE
+        self.assertEqual([p[1][1] for p in ptr_lock_entries], ["child-src", "large-amount"])
+        self.assertEqual(len(rv_lock_entries), 1)
+        self.assertIn("ORDER BY rule_id ASC, version ASC", rv_lock_entries[0][1])
+        self.assertLess(insert_ptr_idx, ptr_lock_entries[0][0])
+        self.assertLess(ptr_lock_entries[-1][0], rv_lock_entries[0][0])
 
         # Ensure native datetime (TIMESTAMPTZ) and %s placeholders (never SQLite '?')
         for sql, params in conn.executed:
@@ -360,8 +414,6 @@ class TestPostgresStorageContract(unittest.TestCase):
                 _QueuedResponse(rows=[]),
                 # 4. INSERT INTO source_revisions ...
                 _QueuedResponse(rowcount=1),
-                # 5. SELECT superseded rule_versions ... FOR UPDATE
-                _QueuedResponse(rows=[]),
             ]
         )
         repo = PostgresRepository(connection_factory=lambda: conn)
@@ -376,6 +428,174 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertEqual(res.quarantined_rules, [])
         self.assertEqual(conn.commits, 1)
         self.assertFalse(any("UPDATE source_pointers" in s for s in conn.statements))
+
+    def test_quarantine_closure_locks_sources_and_rules_ascending_when_child_lt_parent(self) -> None:
+        # Global lock DAG regression test: child ('a', 1) on 'src-a' has parent ('z', 1) on 'src-z'.
+        # Both publish_source_atomic('src-z') AND commit_job_result_atomic(system_quarantine_rule='z')
+        # MUST discover closure unlocked via WITH RECURSIVE, lock source_pointers in ascending
+        # ['src-a', 'src-z'] order, and then lock rule_versions in ONE strictly ascending pass
+        # (['a', 'z'], [1, 1]) with ZERO out-of-order BFS FOR UPDATE queries.
+        closure_a_child_of_z = [
+            {
+                "rule_id": "a",
+                "version": 1,
+                "source_id": "src-a",
+                "parent_rule_id": "z",
+                "parent_version": 1,
+                "is_root": False,
+            },
+            {
+                "rule_id": "z",
+                "version": 1,
+                "source_id": "src-z",
+                "parent_rule_id": None,
+                "parent_version": None,
+                "is_root": True,
+            },
+        ]
+
+        # 1) publish_source_atomic on 'src-z'
+        conn_pub = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),  # INSERT source_pointers ON CONFLICT DO NOTHING
+                _QueuedResponse(rows=closure_a_child_of_z),  # pre-lock WITH RECURSIVE
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-a
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-z
+                _QueuedResponse(rows=[]),  # SELECT source_revisions rev 2
+                _QueuedResponse(rowcount=1),  # UPDATE source_pointers src-z
+                _QueuedResponse(rowcount=1),  # INSERT source_revisions rev 2
+                _QueuedResponse(rows=closure_a_child_of_z),  # authoritative WITH RECURSIVE
+                _QueuedResponse(
+                    rows=[
+                        {"rule_id": "a", "version": 1, "state": "ACTIVE"},
+                        {"rule_id": "z", "version": 1, "state": "ACTIVE"},
+                    ]
+                ),  # single ascending UNNEST FOR UPDATE
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions ('a', 1)
+                _QueuedResponse(rowcount=1),  # INSERT rule_transitions ('a', 1)
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions ('z', 1)
+                _QueuedResponse(rowcount=1),  # INSERT rule_transitions ('z', 1)
+            ]
+        )
+        req = SourcePublishRequest(
+            revision=2, threshold_minor=8000, valid_until="2030-01-01T00:00:00Z"
+        )
+        pub_res = PostgresRepository(connection_factory=lambda: conn_pub).publish_source_atomic(
+            "acme", "src-z", req, sha256_digest(req.model_dump(mode="json")), "pub-1", self.now
+        )
+        self.assertEqual(
+            [(q["rule_id"], q["version"], q["reason"]) for q in pub_res.quarantined_rules],
+            [
+                ("a", 1, "PARENT_RULE_QUARANTINED"),
+                ("z", 1, "SOURCE_REVISION_SUPERSEDED"),
+            ],
+        )
+
+        # 2) commit_job_result_atomic(system_quarantine_rule={'rule_id': 'z', 'version': 1})
+        conn_job = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=1),  # fenced UPDATE worker_jobs
+                _QueuedResponse(rows=closure_a_child_of_z),  # pre-lock WITH RECURSIVE
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-a
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-z
+                _QueuedResponse(rows=closure_a_child_of_z),  # authoritative WITH RECURSIVE
+                _QueuedResponse(
+                    rows=[
+                        {"rule_id": "a", "version": 1, "state": "ACTIVE"},
+                        {"rule_id": "z", "version": 1, "state": "ACTIVE"},
+                    ]
+                ),  # single ascending UNNEST FOR UPDATE
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions ('a', 1)
+                _QueuedResponse(rowcount=1),  # INSERT rule_transitions ('a', 1)
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions ('z', 1)
+                _QueuedResponse(rowcount=1),  # INSERT rule_transitions ('z', 1)
+            ]
+        )
+        ok_job = PostgresRepository(connection_factory=lambda: conn_job).commit_job_result_atomic(
+            "acme",
+            "job-1",
+            "tok-1",
+            {"ok": True},
+            JobEffectBatch(system_quarantine_rule={"rule_id": "z", "version": 1}),
+            self.now,
+        )
+        self.assertTrue(ok_job)
+
+        # 3) commit_job_result_atomic(quarantine_expired_all=True) with ('a', 1) child of ('z', 1)
+        conn_exp = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=1),  # fenced UPDATE worker_jobs
+                _QueuedResponse(rows=closure_a_child_of_z),  # pre-lock WITH RECURSIVE expired
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-a
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-z
+                _QueuedResponse(rows=closure_a_child_of_z),  # authoritative WITH RECURSIVE expired
+                _QueuedResponse(
+                    rows=[
+                        {"rule_id": "a", "version": 1, "state": "ACTIVE"},
+                        {"rule_id": "z", "version": 1, "state": "ACTIVE"},
+                    ]
+                ),  # single ascending UNNEST FOR UPDATE
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions ('a', 1)
+                _QueuedResponse(rowcount=1),  # INSERT rule_transitions ('a', 1)
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions ('z', 1)
+                _QueuedResponse(rowcount=1),  # INSERT rule_transitions ('z', 1)
+            ]
+        )
+        ok_exp = PostgresRepository(connection_factory=lambda: conn_exp).commit_job_result_atomic(
+            "acme",
+            "job-exp",
+            "tok-exp",
+            {"ok": True},
+            JobEffectBatch(quarantine_expired_all=True),
+            self.now,
+        )
+        self.assertTrue(ok_exp)
+
+        # Assert exact global lock order across ALL THREE quarantine entrypoints
+        for label, conn in (
+            ("publish_source_atomic", conn_pub),
+            ("commit_job_system_quarantine", conn_job),
+            ("commit_job_expired_sweep", conn_exp),
+        ):
+            with self.subTest(entrypoint=label):
+                recursive_queries = [
+                    (i, sql)
+                    for i, (sql, _) in enumerate(conn.executed)
+                    if "WITH RECURSIVE" in sql
+                ]
+                ptr_locks = [
+                    (i, params)
+                    for i, (sql, params) in enumerate(conn.executed)
+                    if "FROM source_pointers" in sql and "FOR UPDATE" in sql
+                ]
+                rv_locks = [
+                    (i, sql, params)
+                    for i, (sql, params) in enumerate(conn.executed)
+                    if "FROM rule_versions" in sql and "FOR UPDATE" in sql
+                ]
+                # WITH RECURSIVE discovery NEVER takes row locks
+                self.assertEqual(len(recursive_queries), 2)
+                for _, rsql in recursive_queries:
+                    self.assertNotIn("FOR UPDATE", rsql)
+                # source_pointers locked strictly ascending: ['src-a', 'src-z']
+                self.assertEqual([p[1][1] for p in ptr_locks], ["src-a", "src-z"])
+                # Single ascending rule_versions FOR UPDATE pass strictly AFTER all source_pointers locks
+                self.assertEqual(len(rv_locks), 1)
+                rv_idx, rv_sql, rv_params = rv_locks[0]
+                self.assertGreater(rv_idx, ptr_locks[-1][0])
+                self.assertIn("UNNEST(%s::text[], %s::bigint[])", rv_sql)
+                self.assertIn("ORDER BY rule_id ASC, version ASC", rv_sql)
+                assert rv_params is not None
+                self.assertEqual(rv_params[1], ["a", "z"])
+                self.assertEqual(rv_params[2], [1, 1])
+
+                # UPDATE rule_versions also executes in ascending ('a', 1) -> ('z', 1) order
+                updated_rules = [
+                    (params[2], params[3])
+                    for sql, params in conn.executed
+                    if "UPDATE rule_versions" in sql and params is not None
+                ]
+                self.assertEqual(updated_rules, [("a", 1), ("z", 1)])
 
     def test_fenced_job_completion_uses_clock_timestamp_and_rolls_back_on_zero_rows(self) -> None:
         # 1) Default use_db_clock_for_leases=True with rowcount=0 -> rollback & zero effects
@@ -447,16 +667,29 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertEqual(conn_fake_clock.executed[0][1][-1], self.now)
 
         # 3) rowcount=1 commits fenced update + all JobEffectBatch effects atomically
+        sys_closure = [
+            {
+                "rule_id": "r-1",
+                "version": 1,
+                "source_id": "src-1",
+                "parent_rule_id": None,
+                "parent_version": None,
+                "is_root": True,
+            }
+        ]
         conn_ok = RecordingConnection(
             responses=[
                 _QueuedResponse(rowcount=1),  # fenced UPDATE worker_jobs
                 _QueuedResponse(rowcount=1),  # UPDATE eval_cohorts
                 _QueuedResponse(rowcount=1),  # INSERT INTO pawl_certificates
+                _QueuedResponse(rows=sys_closure),  # pre-lock WITH RECURSIVE (system_quarantine_rule)
+                _QueuedResponse(rows=[]),  # pre-lock WITH RECURSIVE (expired sweep)
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-1
+                _QueuedResponse(rows=sys_closure),  # authoritative WITH RECURSIVE (sys)
+                _QueuedResponse(rows=[]),  # authoritative WITH RECURSIVE (expired sweep)
                 _QueuedResponse(rows=[{"rule_id": "r-1", "version": 1, "state": "ACTIVE"}]),
                 _QueuedResponse(rowcount=1),  # UPDATE rule_versions
                 _QueuedResponse(rowcount=1),  # INSERT INTO rule_transitions
-                _QueuedResponse(rows=[]),  # children of r-1
-                _QueuedResponse(rows=[]),  # expired rules sweep
             ]
         )
         repo_ok = PostgresRepository(connection_factory=lambda: conn_ok)
@@ -469,7 +702,8 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertEqual(conn_ok.rollbacks, 0)
         self.assertTrue(any("UPDATE eval_cohorts" in s for s in conn_ok.statements))
         self.assertTrue(any("INSERT INTO pawl_certificates" in s for s in conn_ok.statements))
-        self.assertTrue(any("FOR UPDATE OF rv" in s for s in conn_ok.statements))
+        self.assertTrue(any("FROM source_pointers" in s and "FOR UPDATE" in s for s in conn_ok.statements))
+        self.assertTrue(any("UNNEST(%s::text[], %s::bigint[])" in s and "FOR UPDATE" in s for s in conn_ok.statements))
 
     def test_worker_lease_uses_for_update_skip_locked(self) -> None:
         leased_row = {
@@ -1063,13 +1297,25 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertTrue(ctx.exception.security_event)
 
         # System quarantine bounds overlong review_id/reviewer_id/reason
+        long_closure = [
+            {
+                "rule_id": long_rule,
+                "version": 1,
+                "source_id": "src-long",
+                "parent_rule_id": None,
+                "parent_version": None,
+                "is_root": True,
+            }
+        ]
         conn_long = RecordingConnection(
             responses=[
                 _QueuedResponse(rowcount=1),  # fenced UPDATE worker_jobs
+                _QueuedResponse(rows=long_closure),  # pre-lock WITH RECURSIVE
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-long
+                _QueuedResponse(rows=long_closure),  # authoritative WITH RECURSIVE
                 _QueuedResponse(rows=[{"rule_id": long_rule, "version": 1, "state": "ACTIVE"}]),
                 _QueuedResponse(rowcount=1),  # UPDATE rule_versions
                 _QueuedResponse(rowcount=1),  # INSERT INTO rule_transitions
-                _QueuedResponse(rows=[]),  # children
             ]
         )
         repo_long = PostgresRepository(connection_factory=lambda: conn_long)
