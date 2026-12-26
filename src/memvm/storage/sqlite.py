@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import sqlite3
 import threading
@@ -61,12 +62,46 @@ from memvm.storage.protocol import (
     JobEffectBatch,
     PublishSourceResult,
     ScopedRoutingCandidate,
+    bound_identifier,
     load_migration_sql,
 )
 
 
 class _SelfApprovalRollback(Exception):
     """Internal control-flow sentinel to roll back business tx before independent audit write."""
+
+
+def _classify_integrity_error(
+    exc: sqlite3.IntegrityError,
+    *,
+    conflict_code: str,
+    conflict_message: str,
+    validation_code: str,
+    validation_message: str,
+) -> ConflictError | ValidationError:
+    """Classify sqlite3.IntegrityError into ValidationError (CHECK/NOTNULL) or ConflictError (PK/UNIQUE)."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    msg = str(exc)
+    if (
+        code in (sqlite3.SQLITE_CONSTRAINT_CHECK, sqlite3.SQLITE_CONSTRAINT_NOTNULL)
+        or "CHECK constraint failed" in msg
+        or "NOT NULL constraint failed" in msg
+    ):
+        return ValidationError(validation_code, f"{validation_message}: {msg}")
+    if (
+        code in (sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY)
+        or "UNIQUE constraint failed" in msg
+    ):
+        return ConflictError(conflict_code, conflict_message)
+    return ValidationError(validation_code, f"{validation_message}: {msg}")
+
+
+def _require_finite_float(value: float, *, field_name: str, error_code: str) -> float:
+    """Reject NaN/Infinity floats before SQLite converts NaN to NULL."""
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValidationError(error_code, f"{field_name} must be a finite float")
+    return val
 
 
 class SQLiteRepository:
@@ -426,11 +461,14 @@ class SQLiteRepository:
                 """,
                 (now_str, tenant_id, rule_id, version),
             )
-            transition_id = f"sys-quar-{uuid.uuid4().hex}"
+            transition_id = bound_identifier(f"sys-quar-{uuid.uuid4().hex}", 128)
+            bounded_review_id = bound_identifier(review_id, 128)
+            bounded_reviewer_id = bound_identifier(reviewer_id, 128)
+            bounded_reason = bound_identifier(reason, 512)
             req_digest = sha256_digest(
                 {
-                    "trigger": reason,
-                    "review_id": review_id,
+                    "trigger": bounded_reason,
+                    "review_id": bounded_review_id,
                     "rule_id": rule_id,
                     "version": version,
                     "from_state": from_state,
@@ -451,9 +489,9 @@ class SQLiteRepository:
                     version,
                     transition_id,
                     from_state,
-                    review_id,
-                    reviewer_id,
-                    reason,
+                    bounded_review_id,
+                    bounded_reviewer_id,
+                    bounded_reason,
                     req_digest,
                     now_str,
                 ),
@@ -464,7 +502,7 @@ class SQLiteRepository:
                     "version": version,
                     "from_state": from_state,
                     "to_state": "QUARANTINED",
-                    "reason": reason,
+                    "reason": bounded_reason,
                     "transition_id": transition_id,
                 }
             )
@@ -493,7 +531,9 @@ class SQLiteRepository:
                     child["version"],
                     child["state"],
                     "PARENT_RULE_QUARANTINED",
-                    f"system:parent-drift:{parent_rule_id}:v{parent_version}",
+                    bound_identifier(
+                        f"system:parent-drift:{parent_rule_id}:v{parent_version}", 128
+                    ),
                 )
 
         return quarantined
@@ -545,9 +585,12 @@ class SQLiteRepository:
                 ),
             )
         except sqlite3.IntegrityError as exc:
-            raise ConflictError(
-                "CERTIFICATE_ALREADY_EXISTS",
-                f"PAWL certificate {cert.certificate_id!r} already exists",
+            raise _classify_integrity_error(
+                exc,
+                conflict_code="CERTIFICATE_ALREADY_EXISTS",
+                conflict_message=f"PAWL certificate {cert.certificate_id!r} already exists",
+                validation_code="INVALID_PAWL_CERTIFICATE",
+                validation_message=f"Invalid PAWL certificate {cert.certificate_id!r}",
             ) from exc
 
     @staticmethod
@@ -580,9 +623,12 @@ class SQLiteRepository:
                 ),
             )
         except sqlite3.IntegrityError as exc:
-            raise ConflictError(
-                "TRACE_ALREADY_EXISTS",
-                f"Trace record {trace.trace_record_id!r} already exists",
+            raise _classify_integrity_error(
+                exc,
+                conflict_code="TRACE_ALREADY_EXISTS",
+                conflict_message=f"Trace record {trace.trace_record_id!r} already exists",
+                validation_code="INVALID_RAW_TRACE",
+                validation_message=f"Invalid trace record {trace.trace_record_id!r}",
             ) from exc
 
     # ------------------------------------------------------------------
@@ -697,7 +743,9 @@ class SQLiteRepository:
                 tenant_id,
                 [(r["rule_id"], r["version"], r["state"]) for r in superseded_rows],
                 root_reason="SOURCE_REVISION_SUPERSEDED",
-                root_review_id=f"system:source-drift:{source_id}:r{req.revision}",
+                root_review_id=bound_identifier(
+                    f"system:source-drift:{source_id}:r{req.revision}", 128
+                ),
                 reviewer_id="system:drift",
                 now_str=now_str,
             )
@@ -1267,9 +1315,12 @@ class SQLiteRepository:
                         ),
                     )
                 except sqlite3.IntegrityError as exc:
-                    raise ConflictError(
-                        "ACTIVE_VERSION_EXISTS",
-                        f"Rule {rule_id!r} already has an ACTIVE version",
+                    raise _classify_integrity_error(
+                        exc,
+                        conflict_code="ACTIVE_VERSION_EXISTS",
+                        conflict_message=f"Rule {rule_id!r} already has an ACTIVE version",
+                        validation_code="INVALID_TRANSITION",
+                        validation_message=f"Invalid rule state transition for {rule_id!r} v{version}",
                     ) from exc
 
                 conn.execute(
@@ -1317,13 +1368,16 @@ class SQLiteRepository:
                 )
                 return updated_rule, new_transition, True
         except _SelfApprovalRollback:
+            endpoint = bound_identifier(
+                f"/v1/rules/{rule_id}/versions/{version}/transitions/{transition_id}", 256
+            )
             self.record_security_rejection(
                 SecurityRejectionRecord(
                     rejection_id=f"rej-{uuid.uuid4().hex}",
                     auth_tenant_id=tenant_id,
                     auth_subject=reviewer_id,
                     reason_code="SELF_APPROVAL_FORBIDDEN",
-                    endpoint=f"/v1/rules/{rule_id}/versions/{version}/transitions/{transition_id}",
+                    endpoint=endpoint,
                     occurred_at=now_utc,
                     sanitized_context={
                         "rule_id": rule_id,
@@ -1335,7 +1389,7 @@ class SQLiteRepository:
             raise ForbiddenError(
                 "SELF_APPROVAL_FORBIDDEN",
                 "Reviewer cannot transition a rule version they authored",
-                security_event=True,
+                security_event=False,
             )
 
     # ------------------------------------------------------------------
@@ -1579,9 +1633,12 @@ class SQLiteRepository:
                     ),
                 )
             except sqlite3.IntegrityError as exc:
-                raise ConflictError(
-                    "COHORT_ALREADY_EXISTS",
-                    f"Cohort {cohort_id!r} already exists",
+                raise _classify_integrity_error(
+                    exc,
+                    conflict_code="COHORT_ALREADY_EXISTS",
+                    conflict_message=f"Cohort {cohort_id!r} already exists",
+                    validation_code="INVALID_COHORT",
+                    validation_message=f"Invalid cohort {cohort_id!r}",
                 ) from exc
 
             row = conn.execute(
@@ -1653,9 +1710,12 @@ class SQLiteRepository:
                         ),
                     )
             except sqlite3.IntegrityError as exc:
-                raise ConflictError(
-                    "PAIR_ALREADY_EXISTS",
-                    f"Duplicate pair_id in cohort {cohort_id!r}",
+                raise _classify_integrity_error(
+                    exc,
+                    conflict_code="PAIR_ALREADY_EXISTS",
+                    conflict_message=f"Duplicate pair_id in cohort {cohort_id!r}",
+                    validation_code="INVALID_PAIR_RECORD",
+                    validation_message=f"Invalid pair record for cohort {cohort_id!r}",
                 ) from exc
 
             return len(pairs)
@@ -1793,9 +1853,12 @@ class SQLiteRepository:
                     ),
                 )
             except sqlite3.IntegrityError as exc:
-                raise ConflictError(
-                    "EXPERIMENT_ALREADY_EXISTS",
-                    f"PAWL experiment {exp.experiment_id!r} already exists",
+                raise _classify_integrity_error(
+                    exc,
+                    conflict_code="EXPERIMENT_ALREADY_EXISTS",
+                    conflict_message=f"PAWL experiment {exp.experiment_id!r} already exists",
+                    validation_code="INVALID_PAWL_EXPERIMENT",
+                    validation_message=f"Invalid PAWL experiment {exp.experiment_id!r}",
                 ) from exc
         return exp
 
@@ -1825,6 +1888,28 @@ class SQLiteRepository:
         matured_at_str = (
             None if outcome_matured_at is None else format_sqlite_utc(outcome_matured_at)
         )
+        withholding_prob = _require_finite_float(
+            trial.get("withholding_prob", 0.0),
+            field_name="withholding_prob",
+            error_code="INVALID_PAWL_TRIAL",
+        )
+        baseline_score = _require_finite_float(
+            trial["baseline_score"],
+            field_name="baseline_score",
+            error_code="INVALID_PAWL_TRIAL",
+        )
+        reward_val = (
+            None
+            if reward is None
+            else _require_finite_float(
+                reward, field_name="reward", error_code="INVALID_PAWL_TRIAL"
+            )
+        )
+        outcome_delay_s = _require_finite_float(
+            trial.get("outcome_delay_s", 0.0),
+            field_name="outcome_delay_s",
+            error_code="INVALID_PAWL_TRIAL",
+        )
 
         with self._write_tx() as conn:
             exp_row = conn.execute(
@@ -1852,22 +1937,28 @@ class SQLiteRepository:
                         trial["assignment_seq"],
                         trial["trial_id"],
                         bool(trial.get("eligible", True)),
-                        float(trial.get("withholding_prob", 0.0)),
+                        withholding_prob,
                         bool(trial.get("withheld", False)),
-                        float(trial["baseline_score"]),
+                        baseline_score,
                         format_sqlite_utc(assigned_at),
                         outcome_recorded,
-                        None if reward is None else float(reward),
+                        reward_val,
                         bool(trial.get("critical_regression", False)),
-                        float(trial.get("outcome_delay_s", 0.0)),
+                        outcome_delay_s,
                         recorded_at_str,
                         matured_at_str,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
-                raise ConflictError(
-                    "TRIAL_CONFLICT",
-                    f"Trial assignment_seq={trial['assignment_seq']} or trial_id={trial['trial_id']!r} already exists",
+                raise _classify_integrity_error(
+                    exc,
+                    conflict_code="TRIAL_CONFLICT",
+                    conflict_message=(
+                        f"Trial assignment_seq={trial['assignment_seq']} or "
+                        f"trial_id={trial['trial_id']!r} already exists"
+                    ),
+                    validation_code="INVALID_PAWL_TRIAL",
+                    validation_message=f"Invalid PAWL trial for experiment {experiment_id!r}",
                 ) from exc
 
             row = conn.execute(
@@ -1892,6 +1983,12 @@ class SQLiteRepository:
         recorded_at: datetime,
         outcome_matured_at: datetime,
     ) -> dict[str, Any]:
+        reward_val = _require_finite_float(
+            reward, field_name="reward", error_code="INVALID_PAWL_OUTCOME"
+        )
+        delay_val = _require_finite_float(
+            outcome_delay_s, field_name="outcome_delay_s", error_code="INVALID_PAWL_OUTCOME"
+        )
         with self._write_tx() as conn:
             exp_row = conn.execute(
                 "SELECT 1 FROM pawl_experiments WHERE tenant_id = ? AND experiment_id = ?",
@@ -1921,28 +2018,40 @@ class SQLiteRepository:
                     f"Outcome for assignment_seq {assignment_seq} was already recorded",
                 )
 
-            conn.execute(
-                """
-                UPDATE pawl_trials
-                SET outcome_recorded = TRUE,
-                    reward = ?,
-                    critical_regression = ?,
-                    outcome_delay_s = ?,
-                    recorded_at = ?,
-                    outcome_matured_at = ?
-                WHERE tenant_id = ? AND experiment_id = ? AND assignment_seq = ?
-                """,
-                (
-                    float(reward),
-                    bool(critical_regression),
-                    float(outcome_delay_s),
-                    format_sqlite_utc(recorded_at),
-                    format_sqlite_utc(outcome_matured_at),
-                    tenant_id,
-                    experiment_id,
-                    assignment_seq,
-                ),
-            )
+            try:
+                conn.execute(
+                    """
+                    UPDATE pawl_trials
+                    SET outcome_recorded = TRUE,
+                        reward = ?,
+                        critical_regression = ?,
+                        outcome_delay_s = ?,
+                        recorded_at = ?,
+                        outcome_matured_at = ?
+                    WHERE tenant_id = ? AND experiment_id = ? AND assignment_seq = ?
+                    """,
+                    (
+                        reward_val,
+                        bool(critical_regression),
+                        delay_val,
+                        format_sqlite_utc(recorded_at),
+                        format_sqlite_utc(outcome_matured_at),
+                        tenant_id,
+                        experiment_id,
+                        assignment_seq,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise _classify_integrity_error(
+                    exc,
+                    conflict_code="TRIAL_CONFLICT",
+                    conflict_message=f"Outcome conflict for assignment_seq={assignment_seq}",
+                    validation_code="INVALID_PAWL_OUTCOME",
+                    validation_message=(
+                        f"Invalid PAWL outcome for experiment {experiment_id!r} "
+                        f"assignment_seq={assignment_seq}"
+                    ),
+                ) from exc
             row = conn.execute(
                 """
                 SELECT *
@@ -2064,25 +2173,34 @@ class SQLiteRepository:
         payload_json = canonical_json(payload)
 
         with self._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO worker_jobs (
-                    job_id, tenant_id, job_type, payload_json, status,
-                    attempts, max_attempts, lease_token, lease_expires_at,
-                    available_at, last_error, result_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'PENDING', 0, ?, NULL, NULL, ?, NULL, NULL, ?, ?)
-                """,
-                (
-                    job_id,
-                    tenant_id,
-                    validated_type.value,
-                    payload_json,
-                    max_attempts,
-                    now_str,
-                    now_str,
-                    now_str,
-                ),
-            )
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO worker_jobs (
+                        job_id, tenant_id, job_type, payload_json, status,
+                        attempts, max_attempts, lease_token, lease_expires_at,
+                        available_at, last_error, result_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'PENDING', 0, ?, NULL, NULL, ?, NULL, NULL, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        tenant_id,
+                        validated_type.value,
+                        payload_json,
+                        max_attempts,
+                        now_str,
+                        now_str,
+                        now_str,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise _classify_integrity_error(
+                    exc,
+                    conflict_code="JOB_ALREADY_EXISTS",
+                    conflict_message=f"Job {job_id!r} already exists",
+                    validation_code="INVALID_WORKER_JOB",
+                    validation_message="Invalid worker job parameters",
+                ) from exc
         return WorkerJobRecord(
             job_id=job_id,
             tenant_id=tenant_id,

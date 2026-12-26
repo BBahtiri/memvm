@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.resources
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -35,6 +36,24 @@ ALLOWED_TRANSITIONS: dict[RuleState, frozenset[RuleState]] = {
 }
 
 InheritanceValidator = Callable[[RuleInput, int, RuleVersionRecord, int], None]
+
+
+def bound_identifier(value: str, max_length: int) -> str:
+    """Deterministically bound a system-generated identifier or path to max_length.
+
+    When ``len(value) <= max_length``, returns ``value`` unchanged. Otherwise
+    truncates the prefix and appends ``:<16-hex-sha256>`` so the result has
+    exact length ``max_length`` and remains deterministic and collision-resistant.
+    """
+    if max_length < 1:
+        raise ValueError("max_length must be >= 1")
+    if len(value) <= max_length:
+        return value
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    suffix = f":{digest[:16]}"
+    if max_length <= len(suffix):
+        return digest[:max_length]
+    return f"{value[: max_length - len(suffix)]}{suffix}"
 
 
 def load_migration_sql(
@@ -139,7 +158,20 @@ class JobEffectBatch:
 
 @runtime_checkable
 class StorageRepository(Protocol):
-    """Tenant-scoped atomic storage repository contract implemented by SQLite & PostgreSQL adapters."""
+    """Tenant-scoped atomic storage repository contract implemented by SQLite & PostgreSQL adapters.
+
+    Security-Rejection Single-Audit Invariant (Ruling 5):
+    - ``apply_transition_atomic`` rolls back the business transaction and persists the
+      sanitized ``SELF_APPROVAL_FORBIDDEN`` row to ``security_rejections`` in its own
+      independent committed transaction (so both CLI and HTTP callers always audit it
+      once), then raises ``ForbiddenError("SELF_APPROVAL_FORBIDDEN", ..., security_event=False)``
+      so transport/HTTP exception handlers that audit ``exc.security_event == True`` NEVER
+      double-record the same rejection.
+    - Storage-raised ``TENANT_MISMATCH`` errors (``ingest_event_atomic``,
+      ``register_pawl_experiment``, ``save_pawl_certificate`` / ``commit_job_result_atomic``)
+      do NOT persist inside storage and raise ``ForbiddenError("TENANT_MISMATCH", ..., security_event=True)``
+      for the caller/API boundary to audit once.
+    """
 
     def apply_migrations(self) -> None: ...
 
@@ -341,5 +373,6 @@ __all__ = [
     "ScopedRoutingCandidate",
     "StorageRepository",
     "SystemClock",
+    "bound_identifier",
     "load_migration_sql",
 ]

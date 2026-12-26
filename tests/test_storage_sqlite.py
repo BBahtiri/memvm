@@ -514,7 +514,7 @@ class TestSQLiteStorage(unittest.TestCase):
                 "acme", "r1", 1, "t-self", tr_act, td_act, "pub-1", self.now, _noop_inherit
             )
         self.assertEqual(ctx.exception.code, "SELF_APPROVAL_FORBIDDEN")
-        self.assertTrue(ctx.exception.security_event)
+        self.assertFalse(ctx.exception.security_event)
         self.assertEqual(self.repo.get_rule_version("acme", "r1", 1).state, "SHADOW")
         rejections = self.repo.list_security_rejections("acme")
         self.assertEqual(len(rejections), 1)
@@ -1105,6 +1105,345 @@ class TestSQLiteStorage(unittest.TestCase):
         self.assertEqual(self.repo.list_pairs_for_rule("other", "r-iso", 1), [])
         self.assertIsNone(self.repo.get_job("other", coh_job.job_id))
         self.assertEqual(self.repo.list_security_rejections("other"), [])
+
+    def test_long_128_char_identifiers_drift_cascade_and_self_approval_do_not_overflow(self):
+        long_src = "s" * 128
+        long_child_src = "c" * 128
+        long_parent_rule = "p" * 128
+        long_child_rule = "r" * 128
+        long_tx_id = "t" * 128
+
+        self._publish_source("acme", long_src, revision=1, threshold_minor=5000)
+        self._publish_source("acme", long_child_src, revision=1, threshold_minor=4000)
+
+        p_in = RuleInput(
+            source_id=long_src,
+            source_revision=1,
+            tool="refund.reserve",
+            currency="USD",
+            operator="GTE",
+            scope_path="base",
+        )
+        c_in = RuleInput(
+            source_id=long_child_src,
+            source_revision=1,
+            tool="refund.reserve",
+            currency="USD",
+            operator="GTE",
+            scope_path="base/tool:refund.reserve",
+            parent_rule_id=long_parent_rule,
+            parent_version=1,
+        )
+        self.repo.compile_rule_atomic("acme", long_parent_rule, 1, p_in, "pub-1", self.now, _noop_inherit)
+        self.repo.compile_rule_atomic("acme", long_child_rule, 1, c_in, "pub-1", self.now, _noop_inherit)
+
+        tr = TransitionRequest(expected_state="SHADOW", target_state="ACTIVE", review_id="rev-1")
+        td = sha256_digest(tr.model_dump(mode="json"))
+
+        # Self-approval with 128-char rule_id + 128-char transition_id -> endpoint bounded to <= 256
+        with self.assertRaises(ForbiddenError) as ctx:
+            self.repo.apply_transition_atomic(
+                "acme", long_parent_rule, 1, long_tx_id, tr, td, "pub-1", self.now, _noop_inherit
+            )
+        self.assertEqual(ctx.exception.code, "SELF_APPROVAL_FORBIDDEN")
+        self.assertFalse(ctx.exception.security_event)
+        rejs = self.repo.list_security_rejections("acme")
+        self.assertEqual(len(rejs), 1)
+        self.assertLessEqual(len(rejs[0].endpoint), 256)
+        self.assertTrue(rejs[0].endpoint.startswith("/v1/rules/"))
+
+        # Validly promote both parent and child, then drift long_src -> rev 2
+        self.repo.apply_transition_atomic(
+            "acme", long_parent_rule, 1, "t-p-act", tr, td, "rev-1", self.now, _noop_inherit
+        )
+        self.repo.apply_transition_atomic(
+            "acme", long_child_rule, 1, "t-c-act", tr, td, "rev-1", self.now, _noop_inherit
+        )
+        res2 = self._publish_source("acme", long_src, revision=2, threshold_minor=8000)
+        self.assertEqual(
+            {(q["rule_id"], q["version"]) for q in res2.quarantined_rules},
+            {(long_parent_rule, 1), (long_child_rule, 1)},
+        )
+
+        # list_rule_transitions must deserialize cleanly via TransitionRecord without max_length failure
+        parent_txs = self.repo.list_rule_transitions("acme", long_parent_rule, 1)
+        child_txs = self.repo.list_rule_transitions("acme", long_child_rule, 1)
+        self.assertEqual(len(parent_txs), 2)
+        self.assertEqual(len(child_txs), 2)
+        for tx in parent_txs + child_txs:
+            self.assertLessEqual(len(tx.review_id), 128)
+            self.assertLessEqual(len(tx.transition_id), 128)
+
+        # Also verify system_quarantine_rule with overlong review_id/reason bounds cleanly
+        self._publish_source("acme", "short-src", revision=1, threshold_minor=3000)
+        self.repo.compile_rule_atomic(
+            "acme",
+            "r-sys-long",
+            1,
+            RuleInput(
+                source_id="short-src",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator="GTE",
+            ),
+            "pub-1",
+            self.now,
+            _noop_inherit,
+        )
+        self.repo.apply_transition_atomic(
+            "acme", "r-sys-long", 1, "t-sl-act", tr, td, "rev-1", self.now, _noop_inherit
+        )
+        job = self.repo.enqueue_job("acme", "PAWL_CHECK", {}, self.now)
+        leased = self.repo.lease_next_job_privileged(self.now, lease_seconds=30)
+        self.assertTrue(
+            self.repo.commit_job_result_atomic(
+                "acme",
+                job.job_id,
+                leased.lease_token,
+                {"ok": True},
+                JobEffectBatch(
+                    system_quarantine_rule={
+                        "rule_id": "r-sys-long",
+                        "version": 1,
+                        "review_id": "x" * 200,
+                        "reviewer_id": "y" * 200,
+                        "reason": "z" * 600,
+                    }
+                ),
+                self.now + timedelta(seconds=1),
+            )
+        )
+        sys_txs = self.repo.list_rule_transitions("acme", "r-sys-long", 1)
+        self.assertEqual(len(sys_txs), 2)
+        self.assertLessEqual(len(sys_txs[1].review_id), 128)
+        self.assertLessEqual(len(sys_txs[1].reviewer_id), 128)
+        self.assertLessEqual(len(sys_txs[1].reason), 512)
+
+    def test_security_event_single_audit_contract_ruling5(self):
+        # 1) Storage-raised TENANT_MISMATCH errors do NOT persist in storage & set security_event=True
+        ev = EventEnvelope(
+            v=1,
+            tenant_id="acme",
+            producer="case_adapter",
+            stream_id="s-r5",
+            seq=1,
+            event_id="evt-r5",
+            run_id="run-r5",
+            occurred_at=self.now,
+            type="tool.observed",
+            data={"tool": "orders.read"},
+        )
+        bad_trace = RawTraceRecord(
+            tenant_id="other",
+            trace_record_id="tr-r5",
+            run_id="run-r5",
+            tool="orders.read",
+            occurred_at=self.now,
+        )
+        with self.assertRaises(ForbiddenError) as ctx:
+            self.repo.ingest_event_atomic(
+                ev, sha256_digest(ev.model_dump(mode="json")), bad_trace, self.now
+            )
+        self.assertEqual(ctx.exception.code, "TENANT_MISMATCH")
+        self.assertTrue(ctx.exception.security_event)
+        self.assertEqual(self.repo.list_security_rejections("acme"), [])
+        self.assertEqual(self.repo.list_security_rejections("other"), [])
+
+        bad_exp = PawlExperimentRecord(
+            tenant_id="other",
+            experiment_id="exp-r5",
+            subject_kind="SKILL",
+            subject_id="skill-r5",
+            subject_revision_digest="sha256:" + "3" * 64,
+            mode="PAIRED",
+            evaluator_version="v1",
+            assignment_policy="paired",
+            q_min=0.10,
+            scale_bound=1.0,
+            alpha=0.05,
+            min_samples=20,
+            authorized=False,
+            created_by="rev-1",
+            created_at=self.now,
+        )
+        with self.assertRaises(ForbiddenError) as ctx:
+            self.repo.register_pawl_experiment("acme", bad_exp)
+        self.assertEqual(ctx.exception.code, "TENANT_MISMATCH")
+        self.assertTrue(ctx.exception.security_event)
+        self.assertEqual(self.repo.list_security_rejections("acme"), [])
+
+        bad_cert = PawlCertificateRecord(
+            tenant_id="other",
+            certificate_id="cert-r5",
+            experiment_id="exp-r5",
+            subject_kind="SKILL",
+            subject_id="skill-r5",
+            subject_revision_digest="sha256:" + "3" * 64,
+            decision="PROBATION",
+            diagnostic_code="UNDERPOWERED",
+            sample_count=0,
+            resolved_prefix_seq=0,
+            pending_count=0,
+            unresolved_gaps=0,
+            ineligible_count=0,
+            critical_regressions=0,
+            alpha=0.05,
+            error_scope="PER_EXPERIMENT",
+            method="WSR_EB",
+            retirement_recommended=False,
+            issued_at=self.now,
+        )
+        with self.assertRaises(ForbiddenError) as ctx:
+            self.repo.save_pawl_certificate("acme", bad_cert)
+        self.assertEqual(ctx.exception.code, "TENANT_MISMATCH")
+        self.assertTrue(ctx.exception.security_event)
+        self.assertEqual(self.repo.list_security_rejections("acme"), [])
+
+        # 2) apply_transition_atomic SELF_APPROVAL_FORBIDDEN persists 1 row & sets security_event=False
+        self._publish_source("acme", "src-r5", revision=1, threshold_minor=5000)
+        self.repo.compile_rule_atomic(
+            "acme",
+            "rule-r5",
+            1,
+            RuleInput(
+                source_id="src-r5",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator="GTE",
+            ),
+            "author-1",
+            self.now,
+            _noop_inherit,
+        )
+        tr = TransitionRequest(expected_state="SHADOW", target_state="ACTIVE", review_id="rev-r5")
+        with self.assertRaises(ForbiddenError) as ctx:
+            self.repo.apply_transition_atomic(
+                "acme",
+                "rule-r5",
+                1,
+                "tx-r5",
+                tr,
+                sha256_digest(tr.model_dump(mode="json")),
+                "author-1",
+                self.now,
+                _noop_inherit,
+            )
+        self.assertEqual(ctx.exception.code, "SELF_APPROVAL_FORBIDDEN")
+        self.assertFalse(ctx.exception.security_event)
+        rejs = self.repo.list_security_rejections("acme")
+        self.assertEqual(len(rejs), 1)
+        self.assertEqual(rejs[0].reason_code, "SELF_APPROVAL_FORBIDDEN")
+
+    def test_sqlite_check_constraints_raise_validation_error_and_pk_raises_conflict(self):
+        # create_cohort: CHECK failures -> ValidationError; duplicate PK -> ConflictError
+        base_cohort = {
+            "cohort_id": "coh-chk",
+            "rule_id": "r-chk",
+            "candidate_version": 1,
+            "use_case": "refunds",
+            "model_revision": "m1",
+            "tool_set": ["refund.reserve"],
+            "source_id": "s1",
+            "source_revision": 1,
+            "target_population": "all",
+            "created_by": "rev-1",
+            "created_at": self.now,
+        }
+        for bad_overrides in (
+            {"status": "BOGUS"},
+            {"sample_count": 0},
+            {"min_pairs": 0},
+            {"candidate_version": 0},
+        ):
+            with self.subTest(cohort_override=bad_overrides):
+                with self.assertRaises(ValidationError) as ctx:
+                    self.repo.create_cohort("acme", {**base_cohort, **bad_overrides})
+                self.assertEqual(ctx.exception.code, "INVALID_COHORT")
+
+        self.repo.create_cohort("acme", base_cohort)
+        with self.assertRaises(ConflictError) as ctx:
+            self.repo.create_cohort("acme", base_cohort)
+        self.assertEqual(ctx.exception.code, "COHORT_ALREADY_EXISTS")
+
+        # Register PAWL experiment for trial/outcome CHECK vs PK tests
+        exp = PawlExperimentRecord(
+            tenant_id="acme",
+            experiment_id="exp-chk",
+            subject_kind="SKILL",
+            subject_id="skill-chk",
+            subject_revision_digest="sha256:" + "4" * 64,
+            mode="IPW_WITHHOLDING",
+            evaluator_version="v1",
+            assignment_policy="bernoulli",
+            q_min=0.10,
+            scale_bound=10.0,
+            alpha=0.05,
+            min_samples=20,
+            authorized=True,
+            created_by="rev-1",
+            created_at=self.now,
+        )
+        self.repo.register_pawl_experiment("acme", exp)
+
+        base_trial = {
+            "assignment_seq": 1,
+            "trial_id": "tr-chk-1",
+            "eligible": True,
+            "withholding_prob": 0.2,
+            "withheld": False,
+            "baseline_score": 0.5,
+            "assigned_at": self.now,
+        }
+        for bad_trial in (
+            {"assignment_seq": 0},
+            {"withholding_prob": 1.5},
+            {"baseline_score": -0.1},
+            {"reward": 1.5},
+            {"outcome_delay_s": -1.0},
+            {"reward": float("nan")},
+        ):
+            with self.subTest(trial_override=bad_trial):
+                with self.assertRaises(ValidationError) as ctx:
+                    self.repo.record_pawl_assignment("acme", "exp-chk", {**base_trial, **bad_trial})
+                self.assertEqual(ctx.exception.code, "INVALID_PAWL_TRIAL")
+
+        # Valid assignment followed by duplicate PK -> ConflictError
+        self.repo.record_pawl_assignment("acme", "exp-chk", base_trial)
+        with self.assertRaises(ConflictError) as ctx:
+            self.repo.record_pawl_assignment("acme", "exp-chk", base_trial)
+        self.assertEqual(ctx.exception.code, "TRIAL_CONFLICT")
+
+        # record_pawl_outcome: CHECK violations & NaN -> ValidationError (never raw IntegrityError!)
+        for bad_reward, bad_delay in ((1.5, 0.0), (-0.1, 0.0), (0.5, -1.0), (float("nan"), 0.0)):
+            with self.subTest(reward=bad_reward, delay=bad_delay):
+                with self.assertRaises(ValidationError) as ctx:
+                    self.repo.record_pawl_outcome(
+                        "acme",
+                        "exp-chk",
+                        1,
+                        bad_reward,
+                        False,
+                        bad_delay,
+                        self.now,
+                        self.now,
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_PAWL_OUTCOME")
+
+        # Trial remained clean/unrecorded after failed CHECK updates; valid outcome now succeeds
+        trials = self.repo.list_pawl_trials("acme", "exp-chk")
+        self.assertFalse(trials[0]["outcome_recorded"])
+        ok_trial = self.repo.record_pawl_outcome(
+            "acme", "exp-chk", 1, 0.8, False, 2.0, self.now, self.now + timedelta(seconds=2)
+        )
+        self.assertTrue(ok_trial["outcome_recorded"])
+        self.assertEqual(ok_trial["reward"], 0.8)
+
+        # enqueue_job: CHECK max_attempts >= 1 -> ValidationError
+        with self.assertRaises(ValidationError) as ctx:
+            self.repo.enqueue_job("acme", "DRIFT_PROBE", {}, self.now, max_attempts=0)
+        self.assertEqual(ctx.exception.code, "INVALID_WORKER_JOB")
 
 
 if __name__ == "__main__":

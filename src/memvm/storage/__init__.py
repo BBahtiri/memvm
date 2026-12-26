@@ -12,6 +12,7 @@ from memvm.storage.protocol import (
     ScopedRoutingCandidate,
     StorageRepository,
     SystemClock,
+    bound_identifier,
     load_migration_sql,
 )
 from memvm.storage.sqlite import SQLiteRepository
@@ -29,5 +30,6 @@ __all__ = [
     "ScopedRoutingCandidate",
     "StorageRepository",
     "SystemClock",
+    "bound_identifier",
     "load_migration_sql",
 ]
