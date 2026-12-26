@@ -1,0 +1,1553 @@
+"""Unit contract tests for PostgresRepository using a recording DB-API cursor (no psycopg required)."""
+
+from __future__ import annotations
+
+import re
+import sys
+import unittest
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, Self
+
+from memvm.core.canonical import canonical_json, sha256_digest
+from memvm.core.errors import (
+    ConflictError,
+    ForbiddenError,
+    ValidationError,
+)
+from memvm.core.models import (
+    EventEnvelope,
+    JobStatus,
+    PairRecordInput,
+    PawlCertificateRecord,
+    PawlExperimentRecord,
+    RawTraceRecord,
+    RuleInput,
+    RuleState,
+    SourcePublishRequest,
+    TransitionRequest,
+)
+from memvm.storage.postgres import PostgresRepository
+from memvm.storage.protocol import (
+    JobEffectBatch,
+    StorageRepository,
+    load_migration_sql,
+)
+
+
+def _noop_inherit(*_args: Any) -> None:
+    return None
+
+
+@dataclass
+class _FakeDiag:
+    sqlstate: str | None = None
+    constraint_name: str | None = None
+
+
+class _FakePGError(Exception):
+    """Synthetic PostgreSQL DB-API exception exposing psycopg3-compatible sqlstate & diag."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sqlstate: str | None = None,
+        constraint_name: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.diag = _FakeDiag(sqlstate=sqlstate, constraint_name=constraint_name)
+
+
+@dataclass
+class _QueuedResponse:
+    rows: list[dict[str, Any]] | None = None
+    rowcount: int = 1
+    error: Exception | None = None
+
+
+class RecordingCursor:
+    """In-memory recording cursor mimicking psycopg3 dict_row cursor behavior."""
+
+    def __init__(
+        self,
+        conn: RecordingConnection,
+        handler: Callable[[str, tuple[Any, ...] | None], _QueuedResponse | None] | None = None,
+    ) -> None:
+        self._conn = conn
+        self._handler = handler
+        self._rows: list[dict[str, Any]] = []
+        self._idx = 0
+        self.rowcount: int = 0
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] | None = None) -> RecordingCursor:
+        norm_params = None if params is None else tuple(params)
+        self._conn.executed.append((sql, norm_params))
+        self._rows = []
+        self._idx = 0
+        self.rowcount = 0
+
+        resp: _QueuedResponse | None = None
+        if self._handler is not None:
+            resp = self._handler(sql, norm_params)
+        elif self._conn.responses:
+            resp = self._conn.responses.pop(0)
+
+        if resp is not None:
+            if resp.error is not None:
+                raise resp.error
+            self.rowcount = resp.rowcount
+            if resp.rows is not None:
+                self._rows = list(resp.rows)
+        return self
+
+    def fetchone(self) -> dict[str, Any] | None:
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return row
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        rest = self._rows[self._idx :]
+        self._idx = len(self._rows)
+        return rest
+
+
+class RecordingConnection:
+    """In-memory recording connection tracking SQL statements, params, commits, and rollbacks."""
+
+    def __init__(
+        self,
+        responses: list[_QueuedResponse] | None = None,
+        handler: Callable[[str, tuple[Any, ...] | None], _QueuedResponse | None] | None = None,
+    ) -> None:
+        self.responses: list[_QueuedResponse] = list(responses or [])
+        self._handler = handler
+        self.executed: list[tuple[str, tuple[Any, ...] | None]] = []
+        self.commits: int = 0
+        self.rollbacks: int = 0
+        self.closed: bool = False
+
+    def cursor(self) -> RecordingCursor:
+        return RecordingCursor(self, handler=self._handler)
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+    @property
+    def statements(self) -> list[str]:
+        return [" ".join(sql.split()) for sql, _ in self.executed]
+
+
+def _make_rule_row(
+    *,
+    tenant_id: str = "acme",
+    rule_id: str = "r-1",
+    version: int = 1,
+    source_id: str = "src-1",
+    source_revision: int = 1,
+    state: str = "SHADOW",
+    was_activated: bool = False,
+    created_by: str = "pub-1",
+    scope_path: str = "base",
+    parent_rule_id: str | None = None,
+    parent_version: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    ts = now or datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
+    src_digest = "sha256:" + "a" * 64
+    applicability = {
+        "source_id": source_id,
+        "source_revision": source_revision,
+        "source_digest": src_digest,
+        "valid_until": "2030-01-01T00:00:00Z",
+        "tool": "refund.reserve",
+        "currency": "USD",
+        "scope_path": scope_path,
+        "tool_schema_digest": None,
+        "preconditions": [],
+    }
+    compiled = {
+        "rule_id": rule_id,
+        "version": version,
+        "source_id": source_id,
+        "source_revision": source_revision,
+        "threshold_minor": 5000,
+    }
+    return {
+        "tenant_id": tenant_id,
+        "rule_id": rule_id,
+        "version": version,
+        "source_id": source_id,
+        "source_revision": source_revision,
+        "tool": "refund.reserve",
+        "currency": "USD",
+        "operator": "GTE",
+        "action": "SUGGEST_REVIEW",
+        "scope_path": scope_path,
+        "parent_rule_id": parent_rule_id,
+        "parent_version": parent_version,
+        "applicability_json": canonical_json(applicability),
+        "compiled_json": canonical_json(compiled),
+        "compiled_digest": sha256_digest(compiled),
+        "state": state,
+        "was_activated": was_activated,
+        "created_by": created_by,
+        "created_at": ts,
+        "updated_at": ts,
+    }
+
+
+def _make_source_rev_row(
+    *,
+    tenant_id: str = "acme",
+    source_id: str = "src-1",
+    revision: int = 1,
+    threshold_minor: int = 5000,
+    valid_until: datetime | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    ts = now or datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
+    vu = valid_until or datetime(2030, 1, 1, 0, 0, 0, tzinfo=UTC)
+    return {
+        "tenant_id": tenant_id,
+        "source_id": source_id,
+        "revision": revision,
+        "threshold_minor": threshold_minor,
+        "valid_until": vu,
+        "metadata_json": "{}",
+        "payload_digest": "sha256:" + "a" * 64,
+        "created_by": "pub-1",
+        "created_at": ts,
+    }
+
+
+class TestPostgresStorageContract(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
+
+    def test_lazy_import_and_protocol_conformance(self) -> None:
+        self.assertNotIn("psycopg", sys.modules)
+        with self.assertRaises(ValueError):
+            PostgresRepository()
+
+        conn = RecordingConnection()
+        repo = PostgresRepository(connection_factory=lambda: conn)
+        self.assertIsInstance(repo, StorageRepository)
+        self.assertTrue(repo.use_db_clock_for_leases)
+        repo.close()
+        self.assertFalse(conn.closed)
+
+        # Opening a real dsn only attempts to import psycopg lazily on first DB call
+        dsn_repo = PostgresRepository(dsn="postgresql://user:pass@localhost:5432/memvm")
+        self.assertNotIn("psycopg", sys.modules)
+        with self.assertRaises(ImportError):
+            dsn_repo.apply_migrations()
+
+    def test_apply_migrations_loads_packaged_postgres_ddl_and_commits(self) -> None:
+        conn = RecordingConnection()
+        repo = PostgresRepository(connection_factory=lambda: conn)
+        repo.apply_migrations()
+
+        self.assertEqual(conn.commits, 1)
+        self.assertEqual(conn.rollbacks, 0)
+        self.assertEqual(len(conn.executed), 1)
+        sql, params = conn.executed[0]
+        self.assertEqual(sql, load_migration_sql("postgres", "001_initial.sql"))
+        self.assertIsNone(params)
+
+    def test_publish_source_locks_pointer_before_rules(self) -> None:
+        conn = RecordingConnection(
+            responses=[
+                # 1. INSERT INTO source_pointers ... ON CONFLICT DO NOTHING (existing pointer -> 0)
+                _QueuedResponse(rowcount=0),
+                # 2. SELECT current_revision FROM source_pointers ... FOR UPDATE
+                _QueuedResponse(rows=[{"current_revision": 1}]),
+                # 3. SELECT * FROM source_revisions ... (rev 2 not yet present)
+                _QueuedResponse(rows=[]),
+                # 4. UPDATE source_pointers ...
+                _QueuedResponse(rowcount=1),
+                # 5. INSERT INTO source_revisions ...
+                _QueuedResponse(rowcount=1),
+                # 6. SELECT rule_id, version, state FROM rule_versions ... FOR UPDATE (1 superseded)
+                _QueuedResponse(rows=[{"rule_id": "r-parent", "version": 1, "state": "ACTIVE"}]),
+                # 7. UPDATE rule_versions SET state='QUARANTINED' (r-parent)
+                _QueuedResponse(rowcount=1),
+                # 8. INSERT INTO rule_transitions (r-parent)
+                _QueuedResponse(rowcount=1),
+                # 9. SELECT children of r-parent ... FOR UPDATE (1 child)
+                _QueuedResponse(rows=[{"rule_id": "r-child", "version": 1, "state": "SHADOW"}]),
+                # 10. UPDATE rule_versions SET state='QUARANTINED' (r-child)
+                _QueuedResponse(rowcount=1),
+                # 11. INSERT INTO rule_transitions (r-child)
+                _QueuedResponse(rowcount=1),
+                # 12. SELECT children of r-child ... FOR UPDATE (none)
+                _QueuedResponse(rows=[]),
+            ]
+        )
+        repo = PostgresRepository(connection_factory=lambda: conn)
+        req = SourcePublishRequest(
+            revision=2, threshold_minor=8000, valid_until="2030-01-01T00:00:00Z"
+        )
+        digest = sha256_digest(req.model_dump(mode="json"))
+
+        res = repo.publish_source_atomic("acme", "large-amount", req, digest, "pub-1", self.now)
+
+        self.assertTrue(res.created)
+        self.assertEqual(res.revision.revision, 2)
+        self.assertEqual(
+            [(q["rule_id"], q["version"], q["reason"]) for q in res.quarantined_rules],
+            [
+                ("r-parent", 1, "SOURCE_REVISION_SUPERSEDED"),
+                ("r-child", 1, "PARENT_RULE_QUARANTINED"),
+            ],
+        )
+        self.assertEqual(conn.commits, 1)
+        self.assertEqual(conn.rollbacks, 0)
+
+        stmts = conn.statements
+        insert_ptr_idx = next(
+            i
+            for i, s in enumerate(stmts)
+            if "INSERT INTO source_pointers" in s and "ON CONFLICT" in s and "DO NOTHING" in s
+        )
+        lock_ptr_idx = next(
+            i
+            for i, s in enumerate(stmts)
+            if "FROM source_pointers" in s and "FOR UPDATE" in s
+        )
+        lock_rules_idx = next(
+            i
+            for i, s in enumerate(stmts)
+            if "FROM rule_versions" in s
+            and "ORDER BY rule_id ASC, version ASC" in s
+            and "FOR UPDATE" in s
+        )
+        self.assertLess(insert_ptr_idx, lock_ptr_idx)
+        self.assertLess(lock_ptr_idx, lock_rules_idx)
+
+        # Ensure native datetime (TIMESTAMPTZ) and %s placeholders (never SQLite '?')
+        for sql, params in conn.executed:
+            self.assertNotIn("?", sql)
+            if "INSERT INTO source_revisions" in sql:
+                assert params is not None
+                self.assertIsInstance(params[4], datetime)  # valid_until
+                self.assertIsInstance(params[8], datetime)  # created_at
+
+    def test_publish_source_first_ever_insert_succeeds_without_redundant_update(self) -> None:
+        conn = RecordingConnection(
+            responses=[
+                # 1. INSERT INTO source_pointers ... ON CONFLICT DO NOTHING -> rowcount=1 (created!)
+                _QueuedResponse(rowcount=1),
+                # 2. SELECT current_revision FROM source_pointers ... FOR UPDATE
+                _QueuedResponse(rows=[{"current_revision": 1}]),
+                # 3. SELECT * FROM source_revisions ...
+                _QueuedResponse(rows=[]),
+                # 4. INSERT INTO source_revisions ...
+                _QueuedResponse(rowcount=1),
+                # 5. SELECT superseded rule_versions ... FOR UPDATE
+                _QueuedResponse(rows=[]),
+            ]
+        )
+        repo = PostgresRepository(connection_factory=lambda: conn)
+        req = SourcePublishRequest(
+            revision=1, threshold_minor=5000, valid_until="2030-01-01T00:00:00Z"
+        )
+        digest = sha256_digest(req.model_dump(mode="json"))
+
+        res = repo.publish_source_atomic("acme", "brand-new", req, digest, "pub-1", self.now)
+
+        self.assertTrue(res.created)
+        self.assertEqual(res.quarantined_rules, [])
+        self.assertEqual(conn.commits, 1)
+        self.assertFalse(any("UPDATE source_pointers" in s for s in conn.statements))
+
+    def test_fenced_job_completion_uses_clock_timestamp_and_rolls_back_on_zero_rows(self) -> None:
+        # 1) Default use_db_clock_for_leases=True with rowcount=0 -> rollback & zero effects
+        conn = RecordingConnection(responses=[_QueuedResponse(rowcount=0)])
+        repo = PostgresRepository(connection_factory=lambda: conn, use_db_clock_for_leases=True)
+        cert = PawlCertificateRecord(
+            tenant_id="acme",
+            certificate_id="cert-stale",
+            experiment_id="exp-1",
+            subject_kind="SKILL",
+            subject_id="skill-1",
+            subject_revision_digest="sha256:" + "1" * 64,
+            decision="PROBATION",
+            diagnostic_code="UNDERPOWERED",
+            sample_count=0,
+            resolved_prefix_seq=0,
+            pending_count=0,
+            unresolved_gaps=0,
+            ineligible_count=0,
+            critical_regressions=0,
+            alpha=0.05,
+            error_scope="PER_EXPERIMENT",
+            method="WSR_EB",
+            retirement_recommended=False,
+            issued_at=self.now,
+        )
+        effects = JobEffectBatch(
+            cohort_update={"cohort_id": "coh-1", "status": "COMPLETED", "summary": {"ok": True}},
+            pawl_certificate=cert,
+            system_quarantine_rule={"rule_id": "r-1", "version": 1},
+            quarantine_expired_all=True,
+        )
+
+        ok = repo.commit_job_result_atomic(
+            "acme", "job-1", "tok-expired", {"ok": True}, effects, self.now
+        )
+
+        self.assertFalse(ok)
+        self.assertEqual(conn.commits, 0)
+        self.assertEqual(conn.rollbacks, 1)
+        self.assertEqual(len(conn.executed), 1)
+        stmt = conn.statements[0]
+        self.assertIn("UPDATE worker_jobs", stmt)
+        self.assertIn("lease_token = NULL", stmt)
+        self.assertIn("lease_expires_at = NULL", stmt)
+        self.assertIn(
+            "WHERE tenant_id = %s AND job_id = %s AND status = 'LEASED' "
+            "AND lease_token = %s AND lease_expires_at > clock_timestamp()",
+            stmt,
+        )
+
+        # 2) use_db_clock_for_leases=False compares lease_expires_at > %s with explicit now
+        conn_fake_clock = RecordingConnection(responses=[_QueuedResponse(rowcount=0)])
+        repo_fake_clock = PostgresRepository(
+            connection_factory=lambda: conn_fake_clock, use_db_clock_for_leases=False
+        )
+        ok_fake = repo_fake_clock.commit_job_result_atomic(
+            "acme", "job-1", "tok-expired", {"ok": True}, JobEffectBatch(), self.now
+        )
+        self.assertFalse(ok_fake)
+        self.assertEqual(conn_fake_clock.rollbacks, 1)
+        self.assertEqual(conn_fake_clock.commits, 0)
+        self.assertIn(
+            "WHERE tenant_id = %s AND job_id = %s AND status = 'LEASED' "
+            "AND lease_token = %s AND lease_expires_at > %s",
+            conn_fake_clock.statements[0],
+        )
+        self.assertNotIn("clock_timestamp()", conn_fake_clock.statements[0])
+        self.assertEqual(conn_fake_clock.executed[0][1][-1], self.now)
+
+        # 3) rowcount=1 commits fenced update + all JobEffectBatch effects atomically
+        conn_ok = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=1),  # fenced UPDATE worker_jobs
+                _QueuedResponse(rowcount=1),  # UPDATE eval_cohorts
+                _QueuedResponse(rowcount=1),  # INSERT INTO pawl_certificates
+                _QueuedResponse(rows=[{"rule_id": "r-1", "version": 1, "state": "ACTIVE"}]),
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions
+                _QueuedResponse(rowcount=1),  # INSERT INTO rule_transitions
+                _QueuedResponse(rows=[]),  # children of r-1
+                _QueuedResponse(rows=[]),  # expired rules sweep
+            ]
+        )
+        repo_ok = PostgresRepository(connection_factory=lambda: conn_ok)
+        self.assertTrue(
+            repo_ok.commit_job_result_atomic(
+                "acme", "job-1", "tok-live", {"ok": True}, effects, self.now
+            )
+        )
+        self.assertEqual(conn_ok.commits, 1)
+        self.assertEqual(conn_ok.rollbacks, 0)
+        self.assertTrue(any("UPDATE eval_cohorts" in s for s in conn_ok.statements))
+        self.assertTrue(any("INSERT INTO pawl_certificates" in s for s in conn_ok.statements))
+        self.assertTrue(any("FOR UPDATE OF rv" in s for s in conn_ok.statements))
+
+    def test_worker_lease_uses_for_update_skip_locked(self) -> None:
+        leased_row = {
+            "job_id": "job-1",
+            "tenant_id": "acme",
+            "job_type": "EVAL_COHORT",
+            "payload_json": '{"cohort_id":"c1"}',
+            "status": "LEASED",
+            "attempts": 1,
+            "max_attempts": 10,
+            "lease_token": "tok-abc",
+            "lease_expires_at": self.now + timedelta(seconds=30),
+            "available_at": self.now,
+            "last_error": None,
+            "result_json": None,
+            "created_at": self.now,
+            "updated_at": self.now,
+        }
+        conn = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),  # park expired exhausted jobs
+                _QueuedResponse(rows=[{"job_id": "job-1"}]),  # claim SELECT ... FOR UPDATE SKIP LOCKED
+                _QueuedResponse(rows=[leased_row], rowcount=1),  # UPDATE ... RETURNING *
+            ]
+        )
+        repo = PostgresRepository(connection_factory=lambda: conn, use_db_clock_for_leases=True)
+        job = repo.lease_next_job_privileged(self.now, lease_seconds=30)
+
+        self.assertIsNotNone(job)
+        assert job is not None
+        self.assertEqual(job.job_id, "job-1")
+        self.assertEqual(job.status, JobStatus.LEASED)
+        self.assertEqual(conn.commits, 1)
+        self.assertEqual(conn.rollbacks, 0)
+
+        claim_sql = next(
+            s
+            for s in conn.statements
+            if s.startswith("SELECT") and "FROM worker_jobs" in s and "FOR UPDATE SKIP LOCKED" in s
+        )
+        self.assertIn("LIMIT 1 FOR UPDATE SKIP LOCKED", claim_sql)
+        self.assertIn("clock_timestamp()", claim_sql)
+
+        # renew_job_lease uses clock_timestamp() when True and explicit %s when False
+        conn_renew = RecordingConnection(responses=[_QueuedResponse(rowcount=1)])
+        repo_renew = PostgresRepository(
+            connection_factory=lambda: conn_renew, use_db_clock_for_leases=True
+        )
+        self.assertTrue(repo_renew.renew_job_lease("acme", "job-1", "tok-abc", self.now, 30))
+        self.assertIn(
+            "WHERE tenant_id = %s AND job_id = %s AND status = 'LEASED' "
+            "AND lease_token = %s AND lease_expires_at > clock_timestamp()",
+            conn_renew.statements[0],
+        )
+
+        # fail_job rolls back when lease lost/expired
+        conn_fail = RecordingConnection(responses=[_QueuedResponse(rows=[])])
+        repo_fail = PostgresRepository(
+            connection_factory=lambda: conn_fail, use_db_clock_for_leases=True
+        )
+        self.assertIsNone(
+            repo_fail.fail_job("acme", "job-1", "tok-expired", "boom", 5.0, False, self.now)
+        )
+        self.assertEqual(conn_fail.rollbacks, 1)
+        self.assertEqual(conn_fail.commits, 0)
+        self.assertIn("lease_expires_at > clock_timestamp()", conn_fail.statements[0])
+        self.assertIn("FOR UPDATE", conn_fail.statements[0])
+
+        # fail_job valid release clears lease_token & lease_expires_at
+        conn_fail_ok = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"attempts": 2, "max_attempts": 10}]),
+                _QueuedResponse(rowcount=1),
+            ]
+        )
+        repo_fail_ok = PostgresRepository(
+            connection_factory=lambda: conn_fail_ok, use_db_clock_for_leases=False
+        )
+        status = repo_fail_ok.fail_job("acme", "job-1", "tok-live", "timeout", 4.0, False, self.now)
+        self.assertEqual(status, "PENDING")
+        self.assertEqual(conn_fail_ok.commits, 1)
+        self.assertIn("lease_token = NULL, lease_expires_at = NULL", conn_fail_ok.statements[1])
+        self.assertIn("lease_expires_at > %s", conn_fail_ok.statements[1])
+
+    def test_evaluation_snapshot_uses_repeatable_read_read_only(self) -> None:
+        rule_row = _make_rule_row(state="ACTIVE", was_activated=True, now=self.now)
+        joined_row = {
+            **rule_row,
+            "current_revision": 1,
+            "sr_revision": 1,
+            "sr_threshold_minor": 5000,
+            "sr_valid_until": datetime(2030, 1, 1, 0, 0, 0, tzinfo=UTC),
+            "sr_metadata_json": "{}",
+            "sr_payload_digest": "sha256:" + "a" * 64,
+            "sr_created_by": "pub-1",
+            "sr_created_at": self.now,
+        }
+
+        conn_direct = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),  # SET TRANSACTION ...
+                _QueuedResponse(rows=[joined_row]),
+            ]
+        )
+        repo_direct = PostgresRepository(connection_factory=lambda: conn_direct)
+        snap = repo_direct.get_active_rule_snapshot("acme", "r-1")
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap.current_revision, 1)
+        self.assertEqual(snap.rule.state, RuleState.ACTIVE)
+        self.assertEqual(
+            conn_direct.statements[0],
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        )
+        self.assertEqual(conn_direct.commits, 1)
+        self.assertFalse(
+            any(
+                re.match(r"^(INSERT|UPDATE|DELETE)\b", s, flags=re.IGNORECASE)
+                for s in conn_direct.statements
+            )
+        )
+
+        conn_scoped = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),  # SET TRANSACTION ...
+                _QueuedResponse(rows=[joined_row]),
+            ]
+        )
+        repo_scoped = PostgresRepository(connection_factory=lambda: conn_scoped)
+        cands = repo_scoped.list_routing_candidates_snapshot("acme", "refund.reserve", "USD")
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(
+            conn_scoped.statements[0],
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        )
+        self.assertIn("was_activated = TRUE", conn_scoped.statements[1])
+        self.assertEqual(conn_scoped.commits, 1)
+
+    def test_compile_and_transition_lock_source_pointers_ascending_before_rule_versions(self) -> None:
+        # 1) compile_rule_atomic: child uses src-z, parent uses src-a -> locks src-a BEFORE src-z,
+        #    and locks BOTH source_pointers BEFORE locking rule_versions FOR UPDATE!
+        parent_row = _make_rule_row(
+            rule_id="r-parent",
+            version=1,
+            source_id="src-a",
+            state="ACTIVE",
+            was_activated=True,
+            now=self.now,
+        )
+        parent_sr = _make_source_rev_row(source_id="src-a", revision=1, threshold_minor=5000, now=self.now)
+        child_sr = _make_source_rev_row(source_id="src-z", revision=1, threshold_minor=4000, now=self.now)
+
+        conn_compile = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"source_id": "src-a"}]),  # unlocked parent peek
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-a
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-z
+                _QueuedResponse(rows=[parent_row]),  # lock parent rule_versions FOR UPDATE
+                _QueuedResponse(rows=[parent_sr]),  # select parent source_revisions
+                _QueuedResponse(rows=[child_sr]),  # select child source_revisions
+                _QueuedResponse(rows=[]),  # select existing child rule_versions
+                _QueuedResponse(rowcount=1),  # INSERT INTO rule_versions ON CONFLICT DO NOTHING
+            ]
+        )
+        repo_compile = PostgresRepository(connection_factory=lambda: conn_compile)
+        ri = RuleInput(
+            source_id="src-z",
+            source_revision=1,
+            tool="refund.reserve",
+            currency="USD",
+            operator="GTE",
+            scope_path="base/tool:refund.reserve",
+            parent_rule_id="r-parent",
+            parent_version=1,
+        )
+        rec, created = repo_compile.compile_rule_atomic(
+            "acme", "r-child", 1, ri, "pub-1", self.now, _noop_inherit
+        )
+        self.assertTrue(created)
+        self.assertEqual(rec.state, RuleState.SHADOW)
+
+        ptr_locks = [
+            (i, params)
+            for i, (sql, params) in enumerate(conn_compile.executed)
+            if "FROM source_pointers" in sql and "FOR UPDATE" in sql
+        ]
+        rv_locks = [
+            (i, params)
+            for i, (sql, params) in enumerate(conn_compile.executed)
+            if "FROM rule_versions" in sql and "FOR UPDATE" in sql
+        ]
+        self.assertEqual([p[1][1] for p in ptr_locks], ["src-a", "src-z"])
+        self.assertEqual(len(rv_locks), 1)
+        self.assertLess(ptr_locks[-1][0], rv_locks[0][0])
+
+        # 2) apply_transition_atomic: child (r-z, 1) with src-z, parent (r-a, 1) with src-a
+        #    -> source_pointers locked in ascending [src-a, src-z] strictly before
+        #    rule_versions locked in ascending [(r-a, 1), (r-z, 1)]!
+        child_row = _make_rule_row(
+            rule_id="r-z",
+            version=1,
+            source_id="src-z",
+            state="SHADOW",
+            scope_path="base/tool:refund.reserve",
+            parent_rule_id="r-a",
+            parent_version=1,
+            now=self.now,
+        )
+        parent_row_a = _make_rule_row(
+            rule_id="r-a",
+            version=1,
+            source_id="src-a",
+            state="ACTIVE",
+            was_activated=True,
+            scope_path="base",
+            now=self.now,
+        )
+        conn_tx = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[]),  # initial idempotency check
+                _QueuedResponse(
+                    rows=[
+                        {
+                            "source_id": "src-z",
+                            "parent_rule_id": "r-a",
+                            "parent_version": 1,
+                            "created_by": "pub-1",
+                        }
+                    ]
+                ),  # unlocked candidate peek
+                _QueuedResponse(rows=[{"source_id": "src-a"}]),  # unlocked parent source peek
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-a
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers src-z
+                _QueuedResponse(rows=[parent_row_a]),  # lock rule_versions (r-a, 1) FOR UPDATE
+                _QueuedResponse(rows=[child_row]),  # lock rule_versions (r-z, 1) FOR UPDATE
+                _QueuedResponse(rows=[]),  # post-lock idempotency re-check
+                _QueuedResponse(rows=[child_sr]),  # candidate source_revision
+                _QueuedResponse(rows=[]),  # other_active check
+                _QueuedResponse(rows=[parent_sr]),  # parent source_revision
+                _QueuedResponse(rows=[]),  # critical regression check
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions
+                _QueuedResponse(rowcount=1),  # INSERT INTO rule_transitions
+            ]
+        )
+        repo_tx = PostgresRepository(connection_factory=lambda: conn_tx)
+        tr = TransitionRequest(expected_state="SHADOW", target_state="ACTIVE", review_id="rev-1")
+        tr_digest = sha256_digest(tr.model_dump(mode="json"))
+
+        seen_validator_args: list[Any] = []
+
+        def _capture_validator(c_in: Any, c_thr: int, p_rec: Any, p_thr: int) -> None:
+            seen_validator_args.append((c_in, c_thr, p_rec, p_thr))
+
+        updated, tx_rec, created_tx = repo_tx.apply_transition_atomic(
+            "acme",
+            "r-z",
+            1,
+            "tx-1",
+            tr,
+            tr_digest,
+            "rev-1",
+            self.now,
+            _capture_validator,
+        )
+        self.assertTrue(created_tx)
+        self.assertEqual(updated.state, RuleState.ACTIVE)
+        self.assertTrue(updated.was_activated)
+        self.assertEqual(tx_rec.to_state, RuleState.ACTIVE)
+        self.assertEqual(len(seen_validator_args), 1)
+        self.assertIsInstance(seen_validator_args[0][0], RuleInput)
+
+        tx_ptr_locks = [
+            (i, params)
+            for i, (sql, params) in enumerate(conn_tx.executed)
+            if "FROM source_pointers" in sql and "FOR UPDATE" in sql
+        ]
+        tx_rv_locks = [
+            (i, params)
+            for i, (sql, params) in enumerate(conn_tx.executed)
+            if "FROM rule_versions" in sql and "FOR UPDATE" in sql
+        ]
+        self.assertEqual([p[1][1] for p in tx_ptr_locks], ["src-a", "src-z"])
+        self.assertEqual([(p[1][1], p[1][2]) for p in tx_rv_locks], [("r-a", 1), ("r-z", 1)])
+        self.assertLess(tx_ptr_locks[-1][0], tx_rv_locks[0][0])
+
+    def test_sqlstate_error_mapping_and_finite_float_guard(self) -> None:
+        # 1) 23505 on uq_rule_versions_single_active -> ACTIVE_VERSION_EXISTS
+        rule_row = _make_rule_row(rule_id="r-1", version=2, source_id="src-1", now=self.now)
+        sr_row = _make_source_rev_row(source_id="src-1", revision=1, now=self.now)
+        conn_active = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[]),  # idempotency
+                _QueuedResponse(
+                    rows=[
+                        {
+                            "source_id": "src-1",
+                            "parent_rule_id": None,
+                            "parent_version": None,
+                            "created_by": "pub-1",
+                        }
+                    ]
+                ),
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock source_pointers
+                _QueuedResponse(rows=[rule_row]),  # lock rule_versions
+                _QueuedResponse(rows=[]),  # post-lock idempotency
+                _QueuedResponse(rows=[sr_row]),  # source_revisions
+                _QueuedResponse(rows=[]),  # other_active
+                _QueuedResponse(rows=[]),  # critical regressions
+                _QueuedResponse(
+                    error=_FakePGError(
+                        'duplicate key value violates unique constraint "uq_rule_versions_single_active"',
+                        sqlstate="23505",
+                        constraint_name="uq_rule_versions_single_active",
+                    )
+                ),
+            ]
+        )
+        repo_active = PostgresRepository(connection_factory=lambda: conn_active)
+        tr = TransitionRequest(expected_state="SHADOW", target_state="ACTIVE", review_id="rev-1")
+        with self.assertRaises(ConflictError) as ctx:
+            repo_active.apply_transition_atomic(
+                "acme",
+                "r-1",
+                2,
+                "tx-race",
+                tr,
+                sha256_digest(tr.model_dump(mode="json")),
+                "rev-1",
+                self.now,
+                _noop_inherit,
+            )
+        self.assertEqual(ctx.exception.code, "ACTIVE_VERSION_EXISTS")
+        self.assertEqual(conn_active.rollbacks, 1)
+
+        # 2) 23505 on event_inbox PK vs sequence constraint
+        ev = EventEnvelope(
+            v=1,
+            tenant_id="acme",
+            producer="case_adapter",
+            stream_id="s-1",
+            seq=1,
+            event_id="evt-1",
+            run_id="run-1",
+            occurred_at=self.now,
+            type="tool.observed",
+            data={"tool": "orders.read"},
+        )
+        ev_digest = sha256_digest(ev.model_dump(mode="json"))
+
+        conn_ev_pk = RecordingConnection(
+            responses=[
+                _QueuedResponse(
+                    error=_FakePGError(
+                        'duplicate key value violates unique constraint "event_inbox_pkey"',
+                        sqlstate="23505",
+                        constraint_name="event_inbox_pkey",
+                    )
+                )
+            ]
+        )
+        with self.assertRaises(ConflictError) as ctx:
+            PostgresRepository(connection_factory=lambda: conn_ev_pk).ingest_event_atomic(
+                ev, ev_digest, None, self.now
+            )
+        self.assertEqual(ctx.exception.code, "EVENT_KEY_COLLISION")
+
+        conn_ev_seq = RecordingConnection(
+            responses=[
+                _QueuedResponse(
+                    error=_FakePGError(
+                        'duplicate key value violates unique constraint "event_inbox_tenant_id_producer_stream_id_seq_key"',
+                        sqlstate="23505",
+                        constraint_name="event_inbox_tenant_id_producer_stream_id_seq_key",
+                    )
+                )
+            ]
+        )
+        with self.assertRaises(ConflictError) as ctx:
+            PostgresRepository(connection_factory=lambda: conn_ev_seq).ingest_event_atomic(
+                ev, ev_digest, None, self.now
+            )
+        self.assertEqual(ctx.exception.code, "SEQUENCE_CONFLICT")
+
+        # 3) 23514 (CheckViolation) & 23502 (NotNullViolation) -> ValidationError, 23505 -> ConflictError
+        base_cohort = {
+            "cohort_id": "coh-1",
+            "rule_id": "r-1",
+            "candidate_version": 1,
+            "use_case": "refunds",
+            "model_revision": "m1",
+            "tool_set": ["refund.reserve"],
+            "source_id": "src-1",
+            "source_revision": 1,
+            "target_population": "all",
+            "created_by": "rev-1",
+            "created_at": self.now,
+        }
+        for sqlstate, expected_exc, expected_code in (
+            ("23514", ValidationError, "INVALID_COHORT"),
+            ("23502", ValidationError, "INVALID_COHORT"),
+            ("23505", ConflictError, "COHORT_ALREADY_EXISTS"),
+        ):
+            c = RecordingConnection(
+                responses=[_QueuedResponse(error=_FakePGError("err", sqlstate=sqlstate))]
+            )
+            with self.assertRaises(expected_exc) as ctx:
+                PostgresRepository(connection_factory=lambda conn=c: conn).create_cohort(
+                    "acme", base_cohort
+                )
+            self.assertEqual(ctx.exception.code, expected_code)
+            self.assertEqual(c.rollbacks, 1)
+
+        # 4) Non-finite floats rejected BEFORE any DB query executes
+        conn_nan = RecordingConnection()
+        repo_nan = PostgresRepository(connection_factory=lambda: conn_nan)
+        with self.assertRaises(ValidationError) as ctx:
+            repo_nan.create_cohort("acme", {**base_cohort, "decision_threshold": float("nan")})
+        self.assertEqual(ctx.exception.code, "INVALID_COHORT")
+        self.assertEqual(conn_nan.executed, [])
+
+        with self.assertRaises(ValidationError) as ctx:
+            repo_nan.record_pawl_assignment(
+                "acme",
+                "exp-1",
+                {
+                    "assignment_seq": 1,
+                    "trial_id": "t1",
+                    "baseline_score": float("inf"),
+                    "assigned_at": self.now,
+                },
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_PAWL_TRIAL")
+        self.assertEqual(conn_nan.executed, [])
+
+        with self.assertRaises(ValidationError) as ctx:
+            repo_nan.record_pawl_outcome(
+                "acme", "exp-1", 1, float("nan"), False, 0.0, self.now, self.now
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_PAWL_OUTCOME")
+        self.assertEqual(conn_nan.executed, [])
+
+        # 5) 23514 on record_pawl_outcome -> ValidationError("INVALID_PAWL_OUTCOME")
+        conn_out_chk = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"?column?": 1}]),  # exp exists
+                _QueuedResponse(rows=[{"outcome_recorded": False}]),  # trial locked
+                _QueuedResponse(
+                    error=_FakePGError("check violation", sqlstate="23514")
+                ),
+            ]
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            PostgresRepository(connection_factory=lambda: conn_out_chk).record_pawl_outcome(
+                "acme", "exp-1", 1, 1.5, False, 0.0, self.now, self.now
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_PAWL_OUTCOME")
+        self.assertEqual(conn_out_chk.rollbacks, 1)
+
+    def test_ruling5_single_audit_contract_and_bounded_identifiers(self) -> None:
+        long_rule = "r" * 128
+        long_tx = "t" * 128
+        conns: list[RecordingConnection] = []
+
+        def _factory() -> RecordingConnection:
+            if not conns:
+                c = RecordingConnection(
+                    responses=[
+                        _QueuedResponse(rows=[]),  # idempotency
+                        _QueuedResponse(
+                            rows=[
+                                {
+                                    "source_id": "src-1",
+                                    "parent_rule_id": None,
+                                    "parent_version": None,
+                                    "created_by": "author-1",
+                                }
+                            ]
+                        ),
+                    ]
+                )
+            else:
+                c = RecordingConnection(responses=[_QueuedResponse(rowcount=1)])
+            conns.append(c)
+            return c
+
+        repo = PostgresRepository(connection_factory=_factory)
+        tr = TransitionRequest(expected_state="SHADOW", target_state="ACTIVE", review_id="rev-1")
+        with self.assertRaises(ForbiddenError) as ctx:
+            repo.apply_transition_atomic(
+                "acme",
+                long_rule,
+                1,
+                long_tx,
+                tr,
+                sha256_digest(tr.model_dump(mode="json")),
+                "author-1",
+                self.now,
+                _noop_inherit,
+            )
+
+        self.assertEqual(ctx.exception.code, "SELF_APPROVAL_FORBIDDEN")
+        self.assertFalse(ctx.exception.security_event)
+        # Business tx rolled back on conn[0]; independent audit tx committed on conn[1]
+        self.assertEqual(len(conns), 2)
+        self.assertEqual(conns[0].rollbacks, 1)
+        self.assertEqual(conns[0].commits, 0)
+        self.assertEqual(conns[1].commits, 1)
+        self.assertEqual(conns[1].rollbacks, 0)
+        audit_sql, audit_params = conns[1].executed[0]
+        self.assertIn("INSERT INTO security_rejections", audit_sql)
+        assert audit_params is not None
+        endpoint = audit_params[4]
+        self.assertLessEqual(len(endpoint), 256)
+        self.assertTrue(endpoint.startswith("/v1/rules/"))
+
+        # Storage-raised TENANT_MISMATCH errors keep security_event=True and do NOT persist audit rows
+        conn_tm = RecordingConnection(responses=[_QueuedResponse(rowcount=1)])
+        repo_tm = PostgresRepository(connection_factory=lambda: conn_tm)
+        ev = EventEnvelope(
+            v=1,
+            tenant_id="acme",
+            producer="case_adapter",
+            stream_id="s-1",
+            seq=1,
+            event_id="evt-tm",
+            run_id="run-1",
+            occurred_at=self.now,
+            type="tool.observed",
+            data={"tool": "orders.read"},
+        )
+        bad_trace = RawTraceRecord(
+            tenant_id="other",
+            trace_record_id="tr-tm",
+            run_id="run-1",
+            tool="orders.read",
+            occurred_at=self.now,
+        )
+        with self.assertRaises(ForbiddenError) as ctx:
+            repo_tm.ingest_event_atomic(ev, sha256_digest(ev.model_dump(mode="json")), bad_trace, self.now)
+        self.assertEqual(ctx.exception.code, "TENANT_MISMATCH")
+        self.assertTrue(ctx.exception.security_event)
+        self.assertEqual(conn_tm.rollbacks, 1)
+        self.assertFalse(any("security_rejections" in s for s in conn_tm.statements))
+
+        bad_exp = PawlExperimentRecord(
+            tenant_id="other",
+            experiment_id="exp-tm",
+            subject_kind="SKILL",
+            subject_id="skill-tm",
+            subject_revision_digest="sha256:" + "3" * 64,
+            mode="PAIRED",
+            evaluator_version="v1",
+            assignment_policy="paired",
+            q_min=0.10,
+            scale_bound=1.0,
+            alpha=0.05,
+            min_samples=20,
+            authorized=False,
+            created_by="rev-1",
+            created_at=self.now,
+        )
+        with self.assertRaises(ForbiddenError) as ctx:
+            repo_tm.register_pawl_experiment("acme", bad_exp)
+        self.assertEqual(ctx.exception.code, "TENANT_MISMATCH")
+        self.assertTrue(ctx.exception.security_event)
+
+        bad_cert = PawlCertificateRecord(
+            tenant_id="other",
+            certificate_id="cert-tm",
+            experiment_id="exp-tm",
+            subject_kind="SKILL",
+            subject_id="skill-tm",
+            subject_revision_digest="sha256:" + "3" * 64,
+            decision="PROBATION",
+            diagnostic_code="UNDERPOWERED",
+            sample_count=0,
+            resolved_prefix_seq=0,
+            pending_count=0,
+            unresolved_gaps=0,
+            ineligible_count=0,
+            critical_regressions=0,
+            alpha=0.05,
+            error_scope="PER_EXPERIMENT",
+            method="WSR_EB",
+            retirement_recommended=False,
+            issued_at=self.now,
+        )
+        with self.assertRaises(ForbiddenError) as ctx:
+            repo_tm.save_pawl_certificate("acme", bad_cert)
+        self.assertEqual(ctx.exception.code, "TENANT_MISMATCH")
+        self.assertTrue(ctx.exception.security_event)
+
+        # System quarantine bounds overlong review_id/reviewer_id/reason
+        conn_long = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=1),  # fenced UPDATE worker_jobs
+                _QueuedResponse(rows=[{"rule_id": long_rule, "version": 1, "state": "ACTIVE"}]),
+                _QueuedResponse(rowcount=1),  # UPDATE rule_versions
+                _QueuedResponse(rowcount=1),  # INSERT INTO rule_transitions
+                _QueuedResponse(rows=[]),  # children
+            ]
+        )
+        repo_long = PostgresRepository(connection_factory=lambda: conn_long)
+        self.assertTrue(
+            repo_long.commit_job_result_atomic(
+                "acme",
+                "job-1",
+                "tok-1",
+                {"ok": True},
+                JobEffectBatch(
+                    system_quarantine_rule={
+                        "rule_id": long_rule,
+                        "version": 1,
+                        "review_id": "x" * 200,
+                        "reviewer_id": "y" * 200,
+                        "reason": "z" * 600,
+                    }
+                ),
+                self.now,
+            )
+        )
+        _, tx_params = next(
+            (sql, params)
+            for sql, params in conn_long.executed
+            if "INSERT INTO rule_transitions" in sql
+        )
+        assert tx_params is not None
+        self.assertLessEqual(len(tx_params[3]), 128)  # transition_id
+        self.assertLessEqual(len(tx_params[5]), 128)  # review_id
+        self.assertLessEqual(len(tx_params[6]), 128)  # reviewer_id
+        self.assertLessEqual(len(tx_params[7]), 512)  # reason
+
+    def test_event_inbox_on_conflict_do_nothing_dedup_and_search_raw_traces_strpos(self) -> None:
+        ev = EventEnvelope(
+            v=1,
+            tenant_id="acme",
+            producer="case_adapter",
+            stream_id="s-1",
+            seq=1,
+            event_id="evt-1",
+            run_id="run-1",
+            occurred_at=self.now,
+            type="tool.observed",
+            data={"tool": "orders.read"},
+        )
+        digest = sha256_digest(ev.model_dump(mode="json"))
+        trace = RawTraceRecord(
+            tenant_id="acme",
+            trace_record_id="tr-1",
+            run_id="run-1",
+            tool="orders.read",
+            occurred_at=self.now,
+        )
+
+        # ACCEPTED -> inserts event_inbox (ON CONFLICT DO NOTHING) + raw_traces
+        conn_acc = RecordingConnection(
+            responses=[_QueuedResponse(rowcount=1), _QueuedResponse(rowcount=1)]
+        )
+        res_acc = PostgresRepository(connection_factory=lambda: conn_acc).ingest_event_atomic(
+            ev, digest, trace, self.now
+        )
+        self.assertEqual(res_acc.status, "ACCEPTED")
+        self.assertIn("ON CONFLICT DO NOTHING", conn_acc.statements[0])
+        self.assertIn("INSERT INTO raw_traces", conn_acc.statements[1])
+
+        # DUPLICATE -> rowcount=0 + re-SELECT matching digest -> zero raw_traces write
+        conn_dup = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),
+                _QueuedResponse(rows=[{"canonical_digest": digest}]),
+            ]
+        )
+        res_dup = PostgresRepository(connection_factory=lambda: conn_dup).ingest_event_atomic(
+            ev, digest, trace, self.now
+        )
+        self.assertEqual(res_dup.status, "DUPLICATE")
+        self.assertFalse(any("raw_traces" in s for s in conn_dup.statements))
+
+        # EVENT_KEY_COLLISION -> rowcount=0 + different digest
+        conn_col = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),
+                _QueuedResponse(rows=[{"canonical_digest": "sha256:" + "f" * 64}]),
+            ]
+        )
+        with self.assertRaises(ConflictError) as ctx:
+            PostgresRepository(connection_factory=lambda: conn_col).ingest_event_atomic(
+                ev, digest, trace, self.now
+            )
+        self.assertEqual(ctx.exception.code, "EVENT_KEY_COLLISION")
+
+        # SEQUENCE_CONFLICT -> rowcount=0 + no row for event_id
+        conn_seq = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),
+                _QueuedResponse(rows=[]),
+            ]
+        )
+        with self.assertRaises(ConflictError) as ctx:
+            PostgresRepository(connection_factory=lambda: conn_seq).ingest_event_atomic(
+                ev, digest, trace, self.now
+            )
+        self.assertEqual(ctx.exception.code, "SEQUENCE_CONFLICT")
+
+        # search_raw_traces uses PostgreSQL STRPOS (not SQLite INSTR) and Python bool
+        conn_search = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),  # SET TRANSACTION
+                _QueuedResponse(rows=[]),
+            ]
+        )
+        PostgresRepository(connection_factory=lambda: conn_search).search_raw_traces(
+            "acme",
+            tool="orders.read",
+            workflow="wf-1",
+            result_status="OK",
+            independent_success=True,
+            query="Needle",
+            limit=25,
+        )
+        sql, params = conn_search.executed[1]
+        self.assertIn("STRPOS(LOWER(", sql)
+        self.assertNotIn("INSTR(", sql)
+        assert params is not None
+        self.assertIs(params[4], True)
+
+    def test_cohort_pawl_and_locking_contracts(self) -> None:
+        # add_pairs locks eval_cohorts FOR UPDATE
+        conn_pairs = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"status": "FROZEN"}]),
+                _QueuedResponse(rowcount=1),
+            ]
+        )
+        pair = PairRecordInput(
+            pair_id="p-1",
+            case_id="c-1",
+            split="EVAL",
+            split_group="g-1",
+            branch_order="WITH_FIRST",
+            inputs_equivalent=True,
+            with_advice_correct=True,
+            without_advice_correct=False,
+            oracle_type="FIXED_EXPECTED",
+        )
+        added = PostgresRepository(connection_factory=lambda: conn_pairs).add_pairs(
+            "acme", "coh-1", [pair], self.now
+        )
+        self.assertEqual(added, 1)
+        self.assertIn("FROM eval_cohorts", conn_pairs.statements[0])
+        self.assertIn("FOR UPDATE", conn_pairs.statements[0])
+
+        # finalize_cohort_atomic locks eval_cohorts FOR UPDATE, seals, and enqueues job
+        conn_fin = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"status": "FROZEN"}]),
+                _QueuedResponse(rowcount=1),
+                _QueuedResponse(rowcount=1),
+            ]
+        )
+        job = PostgresRepository(connection_factory=lambda: conn_fin).finalize_cohort_atomic(
+            "acme", "coh-1", self.now
+        )
+        self.assertEqual(job.status, JobStatus.PENDING)
+        self.assertIn("FOR UPDATE", conn_fin.statements[0])
+        self.assertIn("UPDATE eval_cohorts SET status = 'SEALED'", conn_fin.statements[1])
+        self.assertIn("INSERT INTO worker_jobs", conn_fin.statements[2])
+
+    def test_all_remaining_read_write_methods_and_deserializers(self) -> None:
+        sr_row = _make_source_rev_row(now=self.now)
+        rule_row = _make_rule_row(state="ACTIVE", was_activated=True, now=self.now)
+        tx_row = {
+            "tenant_id": "acme",
+            "rule_id": "r-1",
+            "version": 1,
+            "transition_id": "tx-1",
+            "from_state": "SHADOW",
+            "to_state": "ACTIVE",
+            "review_id": "rev-1",
+            "reviewer_id": "reviewer-1",
+            "reason": "ok",
+            "request_digest": "sha256:" + "b" * 64,
+            "created_at": self.now,
+        }
+        rej_row = {
+            "rejection_id": "rej-1",
+            "auth_tenant_id": "acme",
+            "auth_subject": "sub-1",
+            "reason_code": "TENANT_MISMATCH",
+            "endpoint": "/v1/events",
+            "occurred_at": self.now,
+            "sanitized_context_json": '{"field":"tenant_id"}',
+        }
+        coh_row = {
+            "tenant_id": "acme",
+            "cohort_id": "coh-1",
+            "rule_id": "r-1",
+            "candidate_version": 1,
+            "use_case": "refunds",
+            "model_revision": "m1",
+            "tool_set_json": '["refund.reserve"]',
+            "source_id": "src-1",
+            "source_revision": 1,
+            "target_population": "all",
+            "sample_count": 100,
+            "decision_threshold": 0.05,
+            "min_pairs": 20,
+            "status": "FROZEN",
+            "summary_json": None,
+            "created_by": "rev-1",
+            "created_at": self.now,
+            "updated_at": self.now,
+        }
+        pair_row = {
+            "tenant_id": "acme",
+            "cohort_id": "coh-1",
+            "pair_id": "p-1",
+            "case_id": "c-1",
+            "split": "EVAL",
+            "split_group": "g-1",
+            "branch_order": "WITH_FIRST",
+            "inputs_equivalent": True,
+            "with_advice_correct": True,
+            "without_advice_correct": False,
+            "critical_regression": False,
+            "exclusion_reason": None,
+            "extra_reviews": 1,
+            "cost_delta_minor": 100,
+            "latency_delta_ms": 5,
+            "oracle_type": "FIXED_EXPECTED",
+            "recorded_at": self.now,
+        }
+        exp_row = {
+            "tenant_id": "acme",
+            "experiment_id": "exp-1",
+            "subject_kind": "SKILL",
+            "subject_id": "skill-1",
+            "subject_revision_digest": "sha256:" + "c" * 64,
+            "mode": "PAIRED",
+            "evaluator_version": "v1",
+            "assignment_policy": "paired",
+            "q_min": 0.1,
+            "scale_bound": 1.0,
+            "alpha": 0.05,
+            "error_scope": "PER_EXPERIMENT",
+            "min_samples": 20,
+            "authorized": True,
+            "created_by": "rev-1",
+            "created_at": self.now,
+        }
+        trial_row = {
+            "tenant_id": "acme",
+            "experiment_id": "exp-1",
+            "assignment_seq": 1,
+            "trial_id": "tr-1",
+            "eligible": True,
+            "withholding_prob": 0.2,
+            "withheld": False,
+            "baseline_score": 0.5,
+            "assigned_at": self.now,
+            "outcome_recorded": True,
+            "reward": 0.9,
+            "critical_regression": False,
+            "outcome_delay_s": 1.0,
+            "recorded_at": self.now,
+            "outcome_matured_at": self.now + timedelta(seconds=1),
+        }
+        cert_row = {
+            "tenant_id": "acme",
+            "certificate_id": "cert-1",
+            "experiment_id": "exp-1",
+            "subject_kind": "SKILL",
+            "subject_id": "skill-1",
+            "subject_revision_digest": "sha256:" + "c" * 64,
+            "decision": "PROBATION",
+            "diagnostic_code": "UNDERPOWERED",
+            "sample_count": 1,
+            "resolved_prefix_seq": 1,
+            "pending_count": 0,
+            "unresolved_gaps": 0,
+            "ineligible_count": 0,
+            "critical_regressions": 0,
+            "mean_lift": 0.2,
+            "lcb": -0.1,
+            "ucb": 0.5,
+            "alpha": 0.05,
+            "error_scope": "PER_EXPERIMENT",
+            "method": "WSR_EB",
+            "retirement_recommended": False,
+            "issued_at": self.now,
+        }
+        job_row = {
+            "job_id": "job-read-1",
+            "tenant_id": "acme",
+            "job_type": "DRIFT_PROBE",
+            "payload_json": '{"source_id":"src-1"}',
+            "status": "PENDING",
+            "attempts": 0,
+            "max_attempts": 10,
+            "lease_token": None,
+            "lease_expires_at": None,
+            "available_at": self.now,
+            "last_error": None,
+            "result_json": None,
+            "created_at": self.now,
+            "updated_at": self.now,
+        }
+
+        def _run_read(
+            rows: list[dict[str, Any]], fn: Callable[[PostgresRepository], Any]
+        ) -> tuple[Any, RecordingConnection]:
+            c = RecordingConnection(
+                responses=[_QueuedResponse(rowcount=0), _QueuedResponse(rows=rows)]
+            )
+            res = fn(PostgresRepository(connection_factory=lambda: c))
+            self.assertEqual(
+                c.statements[0],
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            )
+            self.assertEqual(c.commits, 1)
+            return res, c
+
+        src_res, _ = _run_read([{**sr_row, "current_revision": 1}], lambda r: r.get_source("acme", "src-1"))
+        self.assertEqual(src_res[0], 1)
+        self.assertEqual(src_res[1].threshold_minor, 5000)
+
+        rev_res, _ = _run_read([sr_row], lambda r: r.get_source_revision("acme", "src-1", 1))
+        self.assertEqual(rev_res.revision, 1)
+
+        rv_res, _ = _run_read([rule_row], lambda r: r.get_rule_version("acme", "r-1", 1))
+        self.assertEqual(rv_res.state, RuleState.ACTIVE)
+
+        txs_res, _ = _run_read([tx_row], lambda r: r.list_rule_transitions("acme", "r-1", 1))
+        self.assertEqual(len(txs_res), 1)
+        self.assertEqual(txs_res[0].transition_id, "tx-1")
+
+        rejs_res, _ = _run_read([rej_row], lambda r: r.list_security_rejections("acme"))
+        self.assertEqual(rejs_res[0].reason_code, "TENANT_MISMATCH")
+
+        coh_res, _ = _run_read([coh_row], lambda r: r.get_cohort("acme", "coh-1"))
+        self.assertEqual(coh_res["tool_set"], ["refund.reserve"])
+
+        pairs_res, _ = _run_read([pair_row], lambda r: r.list_pairs("acme", "coh-1"))
+        self.assertEqual(pairs_res[0]["pair_id"], "p-1")
+
+        r_pairs_res, _ = _run_read([pair_row], lambda r: r.list_pairs_for_rule("acme", "r-1", 1))
+        self.assertEqual(len(r_pairs_res), 1)
+
+        exp_res, _ = _run_read([exp_row], lambda r: r.get_pawl_experiment("acme", "exp-1"))
+        self.assertEqual(exp_res.experiment_id, "exp-1")
+
+        trials_res, _ = _run_read([trial_row], lambda r: r.list_pawl_trials("acme", "exp-1"))
+        self.assertEqual(trials_res[0]["reward"], 0.9)
+
+        certs_res, _ = _run_read([cert_row], lambda r: r.list_pawl_certificates("acme", "SKILL", "skill-1"))
+        self.assertEqual(certs_res[0].certificate_id, "cert-1")
+
+        job_res, _ = _run_read([job_row], lambda r: r.get_job("acme", "job-read-1"))
+        self.assertEqual(job_res.job_id, "job-read-1")
+
+        # Write paths: register_pawl_experiment, record_pawl_assignment, record_pawl_outcome,
+        # save_pawl_certificate, insert_raw_trace, enqueue_job, renew_job_lease (FakeClock mode)
+        conn_w = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=1),  # register_pawl_experiment
+                _QueuedResponse(rows=[{"?column?": 1}]),  # exp check
+                _QueuedResponse(rows=[trial_row], rowcount=1),  # record_pawl_assignment
+                _QueuedResponse(rows=[{"?column?": 1}]),  # exp check
+                _QueuedResponse(rows=[{"outcome_recorded": False}]),  # lock trial FOR UPDATE
+                _QueuedResponse(rows=[trial_row], rowcount=1),  # update outcome RETURNING *
+                _QueuedResponse(rowcount=1),  # save_pawl_certificate
+                _QueuedResponse(rowcount=1),  # insert_raw_trace
+                _QueuedResponse(rowcount=1),  # enqueue_job
+                _QueuedResponse(rowcount=1),  # renew_job_lease (use_db_clock_for_leases=False)
+            ]
+        )
+        repo_w = PostgresRepository(
+            connection_factory=lambda: conn_w, use_db_clock_for_leases=False
+        )
+        exp_obj = PawlExperimentRecord(
+            tenant_id="acme",
+            experiment_id="exp-1",
+            subject_kind="SKILL",
+            subject_id="skill-1",
+            subject_revision_digest="sha256:" + "c" * 64,
+            mode="PAIRED",
+            evaluator_version="v1",
+            assignment_policy="paired",
+            q_min=0.1,
+            scale_bound=1.0,
+            alpha=0.05,
+            min_samples=20,
+            authorized=True,
+            created_by="rev-1",
+            created_at=self.now,
+        )
+        self.assertEqual(repo_w.register_pawl_experiment("acme", exp_obj).experiment_id, "exp-1")
+        assigned = repo_w.record_pawl_assignment(
+            "acme",
+            "exp-1",
+            {
+                "assignment_seq": 1,
+                "trial_id": "tr-1",
+                "baseline_score": 0.5,
+                "assigned_at": self.now,
+            },
+        )
+        self.assertEqual(assigned["trial_id"], "tr-1")
+        out = repo_w.record_pawl_outcome(
+            "acme", "exp-1", 1, 0.9, False, 1.0, self.now, self.now + timedelta(seconds=1)
+        )
+        self.assertTrue(out["outcome_recorded"])
+        repo_w.save_pawl_certificate(
+            "acme",
+            PawlCertificateRecord(
+                tenant_id="acme",
+                certificate_id="cert-1",
+                experiment_id="exp-1",
+                subject_kind="SKILL",
+                subject_id="skill-1",
+                subject_revision_digest="sha256:" + "c" * 64,
+                decision="PROBATION",
+                diagnostic_code="UNDERPOWERED",
+                sample_count=1,
+                resolved_prefix_seq=1,
+                pending_count=0,
+                unresolved_gaps=0,
+                ineligible_count=0,
+                critical_regressions=0,
+                mean_lift=0.2,
+                lcb=-0.1,
+                ucb=0.5,
+                alpha=0.05,
+                error_scope="PER_EXPERIMENT",
+                method="WSR_EB",
+                retirement_recommended=False,
+                issued_at=self.now,
+            ),
+        )
+        repo_w.insert_raw_trace(
+            RawTraceRecord(
+                tenant_id="acme",
+                trace_record_id="tr-ins-1",
+                run_id="run-1",
+                tool="orders.read",
+                occurred_at=self.now,
+            )
+        )
+        enq = repo_w.enqueue_job("acme", "DRIFT_PROBE", {"source_id": "src-1"}, self.now)
+        self.assertEqual(enq.status, JobStatus.PENDING)
+        self.assertTrue(repo_w.renew_job_lease("acme", enq.job_id, "tok-1", self.now, 30))
+        self.assertIn("lease_expires_at > %s", conn_w.statements[-1])
+        self.assertNotIn("clock_timestamp()", conn_w.statements[-1])
+
+        # Verify DSN-owned connection pool reuses idle connections and closes them on repo.close()
+        opened: list[RecordingConnection] = []
+        pool_repo = PostgresRepository(dsn="postgresql://stub")
+
+        def _fake_open() -> RecordingConnection:
+            c = RecordingConnection(
+                responses=[
+                    _QueuedResponse(rowcount=0),
+                    _QueuedResponse(rows=[]),
+                    _QueuedResponse(rowcount=0),
+                    _QueuedResponse(rows=[]),
+                ]
+            )
+            opened.append(c)
+            return c
+
+        pool_repo._open_dsn_connection = _fake_open  # type: ignore[method-assign]
+        with pool_repo as managed:
+            self.assertIsNone(managed.get_source("acme", "missing-1"))
+            self.assertIsNone(managed.get_source("acme", "missing-2"))
+            self.assertEqual(len(opened), 1)
+            self.assertFalse(opened[0].closed)
+        self.assertTrue(opened[0].closed)
+
+
+if __name__ == "__main__":
+    unittest.main()

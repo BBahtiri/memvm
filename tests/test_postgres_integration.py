@@ -1,0 +1,517 @@
+"""Two-connection PostgreSQL 17 concurrency barrier integration suite.
+
+Mandatory in release CI (GitHub Actions PostgreSQL 17 service) when
+``MEMVM_TEST_POSTGRES_DSN`` is set; skipped cleanly in offline unit runs.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from memvm.core.canonical import sha256_digest
+from memvm.core.errors import ConflictError
+from memvm.core.models import (
+    EventEnvelope,
+    JobStatus,
+    RawTraceRecord,
+    RuleInput,
+    RuleState,
+    SourcePublishRequest,
+    TransitionRequest,
+)
+from memvm.storage.postgres import PostgresRepository
+from memvm.storage.protocol import JobEffectBatch
+
+
+def _noop_inherit(*_args: Any) -> None:
+    return None
+
+
+@unittest.skipUnless(
+    os.environ.get("MEMVM_TEST_POSTGRES_DSN"),
+    "MEMVM_TEST_POSTGRES_DSN not set",
+)
+class TestPostgresConcurrencyIntegration(unittest.TestCase):
+    """Exercises all 6 real two-connection PostgreSQL 17 concurrency races with threading.Barrier(2)."""
+
+    def setUp(self) -> None:
+        self.dsn = os.environ["MEMVM_TEST_POSTGRES_DSN"]
+        self.repo1 = PostgresRepository(dsn=self.dsn, use_db_clock_for_leases=True)
+        self.repo2 = PostgresRepository(dsn=self.dsn, use_db_clock_for_leases=True)
+        self.repo1.apply_migrations()
+        self.tenant_id = f"pg-race-{uuid.uuid4().hex[:12]}"
+        self.now = datetime.now(UTC)
+
+    def tearDown(self) -> None:
+        self.repo1.close()
+        self.repo2.close()
+
+    def _publish(
+        self,
+        repo: PostgresRepository,
+        source_id: str,
+        revision: int,
+        threshold_minor: int = 5000,
+        actor: str = "pub-1",
+    ) -> Any:
+        req = SourcePublishRequest(
+            revision=revision,
+            threshold_minor=threshold_minor,
+            valid_until=self.now + timedelta(days=365),
+        )
+        digest = sha256_digest(req.model_dump(mode="json"))
+        return repo.publish_source_atomic(self.tenant_id, source_id, req, digest, actor, self.now)
+
+    def test_race_1_first_ever_source_publication(self) -> None:
+        # Subcase A: Identical first-ever publication -> exactly one created=True, one created=False
+        source_same = f"src-first-same-{uuid.uuid4().hex[:8]}"
+        req = SourcePublishRequest(
+            revision=1,
+            threshold_minor=5000,
+            valid_until=self.now + timedelta(days=365),
+        )
+        digest = sha256_digest(req.model_dump(mode="json"))
+        barrier = threading.Barrier(2, timeout=15)
+
+        def _worker(repo: PostgresRepository, actor: str) -> Any:
+            barrier.wait()
+            return repo.publish_source_atomic(
+                self.tenant_id, source_same, req, digest, actor, self.now
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_worker, self.repo1, "pub-1")
+            f2 = pool.submit(_worker, self.repo2, "pub-2")
+            r1, r2 = f1.result(), f2.result()
+
+        self.assertEqual(sorted([r1.created, r2.created]), [False, True])
+        self.assertEqual(r1.revision.payload_digest, digest)
+        self.assertEqual(r2.revision.payload_digest, digest)
+        fetched = self.repo1.get_source(self.tenant_id, source_same)
+        self.assertIsNotNone(fetched)
+        assert fetched is not None
+        self.assertEqual(fetched[0], 1)
+
+        # Subcase B: Conflicting first-ever publication -> one succeeds, one raises REVISION_PAYLOAD_MISMATCH
+        source_diff = f"src-first-diff-{uuid.uuid4().hex[:8]}"
+        req_a = SourcePublishRequest(
+            revision=1, threshold_minor=5000, valid_until=self.now + timedelta(days=365)
+        )
+        req_b = SourcePublishRequest(
+            revision=1, threshold_minor=9000, valid_until=self.now + timedelta(days=365)
+        )
+        barrier_b = threading.Barrier(2, timeout=15)
+
+        def _worker_diff(repo: PostgresRepository, r: SourcePublishRequest, actor: str) -> Any:
+            barrier_b.wait()
+            try:
+                return (
+                    "OK",
+                    repo.publish_source_atomic(
+                        self.tenant_id,
+                        source_diff,
+                        r,
+                        sha256_digest(r.model_dump(mode="json")),
+                        actor,
+                        self.now,
+                    ),
+                )
+            except ConflictError as exc:
+                return ("CONFLICT", exc.code)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(_worker_diff, self.repo1, req_a, "pub-a")
+            fb = pool.submit(_worker_diff, self.repo2, req_b, "pub-b")
+            outcomes = [fa.result(), fb.result()]
+
+        ok_outcomes = [o for o in outcomes if o[0] == "OK"]
+        err_outcomes = [o for o in outcomes if o[0] == "CONFLICT"]
+        self.assertEqual(len(ok_outcomes), 1)
+        self.assertEqual(len(err_outcomes), 1)
+        self.assertEqual(err_outcomes[0][1], "REVISION_PAYLOAD_MISMATCH")
+
+    def test_race_2_competing_rule_promotions_active_version_exists(self) -> None:
+        # Exercise BOTH distinct sources (partial unique index uq_rule_versions_single_active)
+        # and shared source (source_pointers FOR UPDATE lock).
+        for label, use_distinct_sources in (("distinct_sources", True), ("shared_source", False)):
+            with self.subTest(mode=label):
+                src1 = f"src-p1-{uuid.uuid4().hex[:8]}"
+                src2 = f"src-p2-{uuid.uuid4().hex[:8]}" if use_distinct_sources else src1
+                self._publish(self.repo1, src1, revision=1, threshold_minor=5000)
+                if use_distinct_sources:
+                    self._publish(self.repo1, src2, revision=1, threshold_minor=6000)
+
+                rule_id = f"rule-promo-{uuid.uuid4().hex[:8]}"
+                self.repo1.compile_rule_atomic(
+                    self.tenant_id,
+                    rule_id,
+                    1,
+                    RuleInput(
+                        source_id=src1,
+                        source_revision=1,
+                        tool="refund.reserve",
+                        currency="USD",
+                        operator="GTE",
+                    ),
+                    "pub-1",
+                    self.now,
+                    _noop_inherit,
+                )
+                self.repo1.compile_rule_atomic(
+                    self.tenant_id,
+                    rule_id,
+                    2,
+                    RuleInput(
+                        source_id=src2,
+                        source_revision=1,
+                        tool="refund.reserve",
+                        currency="USD",
+                        operator="GTE",
+                    ),
+                    "pub-1",
+                    self.now,
+                    _noop_inherit,
+                )
+
+                tr1 = TransitionRequest(
+                    expected_state="SHADOW", target_state="ACTIVE", review_id="rev-1"
+                )
+                tr2 = TransitionRequest(
+                    expected_state="SHADOW", target_state="ACTIVE", review_id="rev-2"
+                )
+                barrier = threading.Barrier(2, timeout=15)
+
+                def _promote(
+                    repo: PostgresRepository,
+                    target_rule_id: str,
+                    ver: int,
+                    tx_id: str,
+                    req: TransitionRequest,
+                    reviewer: str,
+                    sync: threading.Barrier,
+                ) -> tuple[str, Any]:
+                    sync.wait()
+                    try:
+                        rec, _tx, created = repo.apply_transition_atomic(
+                            self.tenant_id,
+                            target_rule_id,
+                            ver,
+                            tx_id,
+                            req,
+                            sha256_digest(req.model_dump(mode="json")),
+                            reviewer,
+                            self.now,
+                            _noop_inherit,
+                        )
+                        return ("OK", (rec.version, rec.state, rec.was_activated, created))
+                    except ConflictError as exc:
+                        return ("CONFLICT", exc.code)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(
+                        _promote, self.repo1, rule_id, 1, "tx-v1", tr1, "reviewer-1", barrier
+                    )
+                    f2 = pool.submit(
+                        _promote, self.repo2, rule_id, 2, "tx-v2", tr2, "reviewer-2", barrier
+                    )
+                    outcomes = [f1.result(), f2.result()]
+
+                ok_outcomes = [o for o in outcomes if o[0] == "OK"]
+                err_outcomes = [o for o in outcomes if o[0] == "CONFLICT"]
+                self.assertEqual(len(ok_outcomes), 1)
+                self.assertEqual(len(err_outcomes), 1)
+                self.assertEqual(err_outcomes[0][1], "ACTIVE_VERSION_EXISTS")
+
+                snap = self.repo1.get_active_rule_snapshot(self.tenant_id, rule_id)
+                self.assertIsNotNone(snap)
+                assert snap is not None
+                self.assertEqual(snap.rule.version, ok_outcomes[0][1][0])
+                self.assertTrue(snap.rule.was_activated)
+
+    def test_race_3_compile_rev1_vs_publish_rev2_zero_unquarantined_shadow(self) -> None:
+        for idx in range(5):
+            source_id = f"src-r3-{idx}-{uuid.uuid4().hex[:8]}"
+            rule_id = f"rule-r3-{idx}-{uuid.uuid4().hex[:8]}"
+            self._publish(self.repo1, source_id, revision=1, threshold_minor=5000)
+
+            ri = RuleInput(
+                source_id=source_id,
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator="GTE",
+            )
+            req2 = SourcePublishRequest(
+                revision=2,
+                threshold_minor=8000,
+                valid_until=self.now + timedelta(days=365),
+            )
+            digest2 = sha256_digest(req2.model_dump(mode="json"))
+            barrier = threading.Barrier(2, timeout=15)
+
+            def _compile(
+                target_rule_id: str,
+                rule_input: RuleInput,
+                sync: threading.Barrier,
+            ) -> tuple[str, Any]:
+                sync.wait()
+                try:
+                    rec, created = self.repo1.compile_rule_atomic(
+                        self.tenant_id,
+                        target_rule_id,
+                        1,
+                        rule_input,
+                        "pub-1",
+                        self.now,
+                        _noop_inherit,
+                    )
+                    return ("COMPILED", (rec.rule_id, rec.version, created))
+                except ConflictError as exc:
+                    return ("STALE", exc.code)
+
+            def _publish_rev2(
+                target_source_id: str,
+                pub_req: SourcePublishRequest,
+                pub_digest: str,
+                sync: threading.Barrier,
+            ) -> Any:
+                sync.wait()
+                return self.repo2.publish_source_atomic(
+                    self.tenant_id, target_source_id, pub_req, pub_digest, "pub-2", self.now
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_comp = pool.submit(_compile, rule_id, ri, barrier)
+                f_pub = pool.submit(_publish_rev2, source_id, req2, digest2, barrier)
+                comp_outcome = f_comp.result()
+                pub_res = f_pub.result()
+
+            self.assertTrue(pub_res.created)
+            self.assertEqual(pub_res.revision.revision, 2)
+
+            stored = self.repo1.get_rule_version(self.tenant_id, rule_id, 1)
+            if comp_outcome[0] == "STALE":
+                self.assertEqual(comp_outcome[1], "STALE_SOURCE")
+                self.assertIsNone(stored)
+            else:
+                self.assertIsNotNone(stored)
+                assert stored is not None
+                self.assertEqual(
+                    stored.state,
+                    RuleState.QUARANTINED,
+                    msg="Rev 1 rule compiled concurrently with rev 2 publish MUST NOT survive unquarantined",
+                )
+                self.assertIn(
+                    (rule_id, 1),
+                    {(q["rule_id"], q["version"]) for q in pub_res.quarantined_rules},
+                )
+
+    def test_race_4_concurrent_duplicate_event_delivery(self) -> None:
+        event_id = f"evt-dup-{uuid.uuid4().hex[:12]}"
+        ev = EventEnvelope(
+            v=1,
+            tenant_id=self.tenant_id,
+            producer="case_adapter",
+            stream_id=f"stream-{uuid.uuid4().hex[:8]}",
+            seq=1,
+            event_id=event_id,
+            run_id="run-race-4",
+            occurred_at=self.now,
+            type="tool.observed",
+            data={"tool": "orders.read", "status": "ok"},
+        )
+        digest = sha256_digest(ev.model_dump(mode="json"))
+        trace = RawTraceRecord(
+            tenant_id=self.tenant_id,
+            trace_record_id=f"tr-{event_id}",
+            run_id="run-race-4",
+            tool="orders.read",
+            result_status="OK",
+            occurred_at=self.now,
+        )
+        barrier = threading.Barrier(2, timeout=15)
+
+        def _ingest(repo: PostgresRepository) -> Any:
+            barrier.wait()
+            return repo.ingest_event_atomic(ev, digest, trace, self.now)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_ingest, self.repo1)
+            f2 = pool.submit(_ingest, self.repo2)
+            r1, r2 = f1.result(), f2.result()
+
+        self.assertEqual(sorted([r1.status, r2.status]), ["ACCEPTED", "DUPLICATE"])
+        self.assertEqual(r1.event_id, event_id)
+        self.assertEqual(r2.event_id, event_id)
+
+        traces = self.repo1.search_raw_traces(self.tenant_id, tool="orders.read")
+        matching = [t for t in traces if t.trace_record_id == trace.trace_record_id]
+        self.assertEqual(len(matching), 1)
+
+    def test_race_5_repeatable_read_snapshot_vs_revision_advance(self) -> None:
+        source_id = f"src-snap-{uuid.uuid4().hex[:8]}"
+        rule_id = f"rule-snap-{uuid.uuid4().hex[:8]}"
+        self._publish(self.repo1, source_id, revision=1, threshold_minor=5000)
+        self.repo1.compile_rule_atomic(
+            self.tenant_id,
+            rule_id,
+            1,
+            RuleInput(
+                source_id=source_id,
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator="GTE",
+            ),
+            "pub-1",
+            self.now,
+            _noop_inherit,
+        )
+        tr = TransitionRequest(expected_state="SHADOW", target_state="ACTIVE", review_id="rev-1")
+        self.repo1.apply_transition_atomic(
+            self.tenant_id,
+            rule_id,
+            1,
+            "tx-snap-act",
+            tr,
+            sha256_digest(tr.model_dump(mode="json")),
+            "reviewer-1",
+            self.now,
+            _noop_inherit,
+        )
+
+        snapshot_taken = threading.Barrier(2, timeout=15)
+        publish_done = threading.Barrier(2, timeout=15)
+
+        def _reader() -> tuple[tuple[int, str], tuple[int, str]]:
+            with self.repo1._read_snapshot() as (_, cur):
+                cur.execute(
+                    """
+                    SELECT sp.current_revision, rv.state
+                    FROM source_pointers sp
+                    JOIN rule_versions rv
+                      ON rv.tenant_id = sp.tenant_id
+                     AND rv.source_id = sp.source_id
+                    WHERE sp.tenant_id = %s AND sp.source_id = %s AND rv.rule_id = %s AND rv.version = 1
+                    """,
+                    (self.tenant_id, source_id, rule_id),
+                )
+                first = cur.fetchone()
+                assert first is not None
+                before = (first["current_revision"], first["state"])
+
+                snapshot_taken.wait()
+                publish_done.wait()
+
+                cur.execute(
+                    """
+                    SELECT sp.current_revision, rv.state
+                    FROM source_pointers sp
+                    JOIN rule_versions rv
+                      ON rv.tenant_id = sp.tenant_id
+                     AND rv.source_id = sp.source_id
+                    WHERE sp.tenant_id = %s AND sp.source_id = %s AND rv.rule_id = %s AND rv.version = 1
+                    """,
+                    (self.tenant_id, source_id, rule_id),
+                )
+                second = cur.fetchone()
+                assert second is not None
+                after_in_same_snapshot = (second["current_revision"], second["state"])
+                return before, after_in_same_snapshot
+
+        def _writer() -> Any:
+            snapshot_taken.wait()
+            res = self._publish(self.repo2, source_id, revision=2, threshold_minor=8000)
+            publish_done.wait()
+            return res
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_read = pool.submit(_reader)
+            f_write = pool.submit(_writer)
+            before, after_same = f_read.result()
+            pub_res = f_write.result()
+
+        self.assertEqual(pub_res.revision.revision, 2)
+        self.assertEqual(before, (1, "ACTIVE"))
+        self.assertEqual(after_same, (1, "ACTIVE"))
+
+        # Fresh snapshot immediately observes rev 2 and quarantined rev 1 rule
+        fresh_src = self.repo1.get_source(self.tenant_id, source_id)
+        self.assertIsNotNone(fresh_src)
+        assert fresh_src is not None
+        self.assertEqual(fresh_src[0], 2)
+        self.assertEqual(fresh_src[1].threshold_minor, 8000)
+        self.assertIsNone(self.repo1.get_active_rule_snapshot(self.tenant_id, rule_id))
+        fresh_rule = self.repo1.get_rule_version(self.tenant_id, rule_id, 1)
+        self.assertIsNotNone(fresh_rule)
+        assert fresh_rule is not None
+        self.assertEqual(fresh_rule.state, RuleState.QUARANTINED)
+
+    def test_race_6_two_workers_racing_lease_next_job_privileged(self) -> None:
+        # Clear any stale jobs from prior test runs so only our single job is claimable
+        with self.repo1._write_tx() as (_, cur):
+            cur.execute("DELETE FROM worker_jobs")
+
+        enqueued = self.repo1.enqueue_job(
+            self.tenant_id,
+            "DRIFT_PROBE",
+            {"source_id": "*"},
+            datetime.now(UTC) - timedelta(seconds=1),
+        )
+        barrier = threading.Barrier(2, timeout=15)
+
+        def _claim(repo: PostgresRepository) -> Any:
+            barrier.wait()
+            return repo.lease_next_job_privileged(datetime.now(UTC), lease_seconds=30)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_claim, self.repo1)
+            f2 = pool.submit(_claim, self.repo2)
+            j1, j2 = f1.result(), f2.result()
+
+        winners = [j for j in (j1, j2) if j is not None]
+        self.assertEqual(len(winners), 1)
+        winner = winners[0]
+        self.assertEqual(winner.job_id, enqueued.job_id)
+        self.assertEqual(winner.status, JobStatus.LEASED)
+        self.assertEqual(winner.attempts, 1)
+        self.assertIsNotNone(winner.lease_token)
+        assert winner.lease_token is not None
+
+        # Wrong token fenced completion fails and rolls back cleanly; valid token commits
+        self.assertFalse(
+            self.repo2.commit_job_result_atomic(
+                self.tenant_id,
+                winner.job_id,
+                "wrong-token",
+                {"ok": False},
+                JobEffectBatch(),
+                datetime.now(UTC),
+            )
+        )
+        self.assertTrue(
+            self.repo1.commit_job_result_atomic(
+                self.tenant_id,
+                winner.job_id,
+                winner.lease_token,
+                {"ok": True},
+                JobEffectBatch(),
+                datetime.now(UTC),
+            )
+        )
+        completed = self.repo1.get_job(self.tenant_id, winner.job_id)
+        self.assertIsNotNone(completed)
+        assert completed is not None
+        self.assertEqual(completed.status, JobStatus.COMPLETED)
+        self.assertIsNone(completed.lease_token)
+        self.assertIsNone(completed.lease_expires_at)
+
+
+if __name__ == "__main__":
+    unittest.main()
