@@ -135,6 +135,18 @@ def export_constraint_package(
     )
 
 
+def _safe_compare_digest(expected: str, actual: object) -> bool:
+    """Constant-time compare expected ASCII/UTF-8 string against an untrusted value as UTF-8 bytes."""
+    if not isinstance(actual, str):
+        return False
+    try:
+        expected_bytes = expected.encode("utf-8")
+        actual_bytes = actual.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(expected_bytes, actual_bytes)
+
+
 def verify_constraint_package(
     pkg: ConstraintPackage,
     signing_key: str | None = None,
@@ -144,13 +156,15 @@ def verify_constraint_package(
         return False
     if pkg.package_version != "1" or pkg.mode != "TIGHTEN_ONLY":
         return False
+    if not isinstance(pkg.package_digest, str):
+        return False
 
     try:
         expected_digest = _compute_package_digest(pkg.model_dump(mode="python"))
     except (TypeError, ValueError):
         return False
 
-    if not hmac.compare_digest(expected_digest, pkg.package_digest):
+    if not _safe_compare_digest(expected_digest, pkg.package_digest):
         return False
 
     if signing_key is not None:
@@ -167,8 +181,11 @@ def verify_constraint_package(
             return False
         if not isinstance(sig_value, str) or not sig_value:
             return False
-        expected_sig = _compute_hmac_hex(signing_key, expected_digest)
-        return hmac.compare_digest(expected_sig, sig_value)
+        try:
+            expected_sig = _compute_hmac_hex(signing_key, expected_digest)
+        except UnicodeEncodeError:
+            return False
+        return _safe_compare_digest(expected_sig, sig_value)
 
     return True
 

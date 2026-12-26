@@ -1127,6 +1127,21 @@ class TestCoreEngine(unittest.TestCase):
         )
         self.assertFalse(verify_constraint_package(tampered_sig, signing_key="epoch-key"))
 
+        # Regression: non-ASCII signature["value"] via JSON and non-ASCII/non-str package_digest
+        # must return False cleanly rather than raising TypeError in hmac.compare_digest.
+        non_ascii_sig_json = signed_pkg.model_copy(
+            update={"signature": {"alg": "HS256", "key_id": "k-2026", "value": "é"}}
+        ).model_dump_json()
+        non_ascii_sig_pkg = ConstraintPackage.model_validate_json(non_ascii_sig_json)
+        self.assertFalse(verify_constraint_package(non_ascii_sig_pkg, signing_key="epoch-key"))
+
+        non_ascii_digest_pkg = signed_pkg.model_copy(update={"package_digest": "sha256:é"})
+        self.assertFalse(verify_constraint_package(non_ascii_digest_pkg))
+        self.assertFalse(verify_constraint_package(non_ascii_digest_pkg, signing_key="epoch-key"))
+
+        non_str_digest_pkg = signed_pkg.model_copy(update={"package_digest": None})
+        self.assertFalse(verify_constraint_package(non_str_digest_pkg))
+
         # Non-existent rule -> 404 RULE_NOT_FOUND
         with self.assertRaises(NotFoundError) as nf_ctx:
             export_constraint_package(self.repo, self.clock, "acme", "missing-rule", 1)
