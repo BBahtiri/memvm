@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memvm"
+version = "0.1.0"
+description = "Executable, drift-aware, and anytime-valid experience compiler and advisory rule engine for AI agents"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "pydantic>=2.10",
+    "uvicorn>=0.32",
+    "click>=8.1",
+    "opentelemetry-api>=1.25",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary,pool]>=3.2"]
+duckdb = ["duckdb>=1.1"]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "ruff>=0.8",
+    "jsonschema>=4.23",
+]
+
+[project.scripts]
+memvm = "memvm.cli.main:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"memvm.storage" = ["migrations/*/*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
