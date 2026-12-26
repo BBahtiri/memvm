@@ -7,7 +7,6 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 from pydantic import (
-    AfterValidator,
     AwareDatetime,
     BaseModel,
     BeforeValidator,
@@ -45,18 +44,7 @@ StrictLiftThresholdFloat = Annotated[
     float, Field(strict=True, ge=-1.0, le=1.0, allow_inf_nan=False)
 ]
 
-
-def _reject_numeric_timestamp(value: Any) -> Any:
-    if isinstance(value, (bool, int, float)):
-        raise ValueError("Timestamp must be an RFC3339 string or timezone-aware datetime")
-    return value
-
-
-UTCDateTime = Annotated[
-    AwareDatetime,
-    BeforeValidator(_reject_numeric_timestamp),
-    AfterValidator(normalize_utc),
-]
+UTCDateTime = Annotated[AwareDatetime, BeforeValidator(normalize_utc)]
 
 PrimitiveValue = (
     StrictBool
@@ -70,23 +58,23 @@ PrimitiveValue = (
 
 SCOPE_PATH_RE = re.compile(
     r"^base(/tool:[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+"
-    r"(/workflow:[a-zA-Z0-9._-]+(/tenant:[a-zA-Z0-9._-]+)?)?)?$"
+    r"(/workflow:[a-zA-Z0-9._-]+(/tenant:[a-zA-Z0-9._-]+)?)?)?\Z"
 )
-TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
-CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
-SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-PRECONDITION_FIELD_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$")
-IDENTIFIER_RE = re.compile(r"^[a-zA-Z0-9._:@-]{1,128}$")
+TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+\Z")
+CURRENCY_RE = re.compile(r"^[A-Z]{3}\Z")
+SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+PRECONDITION_FIELD_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}\Z")
+IDENTIFIER_RE = re.compile(r"^[a-zA-Z0-9._:@-]{1,128}\Z")
 
 _URL_SCHEME_RE = re.compile(
     r"(?i)(?:\b(?:https?|ftp|file|ssh|sftp|ws|wss)://|\b(?:javascript|data|vbscript):)"
 )
 _SHELL_META_RE = re.compile(r"(?:`|\$\(|\$\{|;|&&|\|\||\||[<>]|#!)")
 _CODE_EXPR_RE = re.compile(
-    r"(?i)(?:\b(?:eval|exec|__import__|subprocess|os\.system|popen|compile)\s*\("
+    r"(?i)(?:\b(?:eval|exec|__import__|os\.system|popen|compile|subprocess(?:\.[a-z_][a-z0-9_]*)?)\s*\("
     r"|\bimport\s+[a-z_][a-z0-9_.]*"
     r"|\bfrom\s+[a-z_][a-z0-9_.]*\s+import\b"
-    r"|\blambda\s+[a-z_0-9,\s]*:"
+    r"|\blambda(?:\s+[a-z_0-9,*=\s]*)?:"
     r"|\b(?:bash|sh|zsh|curl|wget|powershell|cmd\.exe)\s+)"
 )
 _FS_PATH_RE = re.compile(
@@ -113,7 +101,7 @@ def _validate_safe_text(value: str, *, max_length: int = 256, field_name: str = 
 
 
 def _validate_digest(value: str, *, field_name: str = "digest") -> str:
-    if not SHA256_DIGEST_RE.match(value):
+    if not SHA256_DIGEST_RE.fullmatch(value):
         raise ValueError(f"{field_name} must match ^sha256:[0-9a-f]{{64}}$")
     return value
 
@@ -265,7 +253,7 @@ class SourceMetadata(StrictModel):
         if value is None:
             return None
         _validate_safe_text(value, max_length=256, field_name="currency")
-        if not CURRENCY_RE.match(value):
+        if not CURRENCY_RE.fullmatch(value):
             raise ValueError("currency must be a 3-letter uppercase ISO-4217 code")
         return value
 
@@ -327,7 +315,7 @@ class PreconditionClause(StrictModel):
     @field_validator("field")
     @classmethod
     def _check_field(cls, value: str) -> str:
-        if not PRECONDITION_FIELD_RE.match(value):
+        if not PRECONDITION_FIELD_RE.fullmatch(value):
             raise ValueError("Precondition field must be a safe identifier")
         return value
 
@@ -378,7 +366,7 @@ class RuleInput(StrictModel):
     @field_validator("source_id")
     @classmethod
     def _check_source_id(cls, value: str) -> str:
-        if not IDENTIFIER_RE.match(value):
+        if not IDENTIFIER_RE.fullmatch(value):
             raise ValueError("source_id must be a valid safe identifier")
         return value
 
@@ -387,28 +375,28 @@ class RuleInput(StrictModel):
     def _check_parent_rule_id(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        if not IDENTIFIER_RE.match(value):
+        if not IDENTIFIER_RE.fullmatch(value):
             raise ValueError("parent_rule_id must be a valid safe identifier")
         return value
 
     @field_validator("tool")
     @classmethod
     def _check_tool(cls, value: str) -> str:
-        if not TOOL_NAME_RE.match(value):
+        if not TOOL_NAME_RE.fullmatch(value):
             raise ValueError("tool must be a dotted lowercase identifier (e.g. 'refund.reserve')")
         return value
 
     @field_validator("currency")
     @classmethod
     def _check_currency(cls, value: str) -> str:
-        if not CURRENCY_RE.match(value):
+        if not CURRENCY_RE.fullmatch(value):
             raise ValueError("currency must be a 3-letter uppercase ISO-4217 code")
         return value
 
     @field_validator("scope_path")
     @classmethod
     def _check_scope_path(cls, value: str) -> str:
-        if not SCOPE_PATH_RE.match(value):
+        if not SCOPE_PATH_RE.fullmatch(value):
             raise ValueError(
                 "scope_path must follow contiguous hierarchy base[/tool:<t>[/workflow:<w>[/tenant:<tn>]]]"
             )
@@ -449,21 +437,21 @@ class ApplicabilityHeader(StrictModel):
     @field_validator("tool")
     @classmethod
     def _check_tool(cls, value: str) -> str:
-        if not TOOL_NAME_RE.match(value):
+        if not TOOL_NAME_RE.fullmatch(value):
             raise ValueError("tool must be a dotted lowercase identifier")
         return value
 
     @field_validator("currency")
     @classmethod
     def _check_currency(cls, value: str) -> str:
-        if not CURRENCY_RE.match(value):
+        if not CURRENCY_RE.fullmatch(value):
             raise ValueError("currency must be a 3-letter uppercase ISO-4217 code")
         return value
 
     @field_validator("scope_path")
     @classmethod
     def _check_scope_path(cls, value: str) -> str:
-        if not SCOPE_PATH_RE.match(value):
+        if not SCOPE_PATH_RE.fullmatch(value):
             raise ValueError("Invalid scope_path")
         return value
 
@@ -507,7 +495,7 @@ class RuleVersionRecord(StrictModel):
     @field_validator("scope_path")
     @classmethod
     def _check_scope_path(cls, value: str) -> str:
-        if not SCOPE_PATH_RE.match(value):
+        if not SCOPE_PATH_RE.fullmatch(value):
             raise ValueError("Invalid scope_path")
         return value
 
@@ -568,21 +556,21 @@ class EvaluationRequest(StrictModel):
     @field_validator("tool")
     @classmethod
     def _check_tool(cls, value: str) -> str:
-        if not TOOL_NAME_RE.match(value):
+        if not TOOL_NAME_RE.fullmatch(value):
             raise ValueError("tool must be a dotted lowercase identifier")
         return value
 
     @field_validator("currency")
     @classmethod
     def _check_currency(cls, value: str) -> str:
-        if not CURRENCY_RE.match(value):
+        if not CURRENCY_RE.fullmatch(value):
             raise ValueError("currency must be a 3-letter uppercase ISO-4217 code")
         return value
 
     @field_validator("scope_path")
     @classmethod
     def _check_scope_path(cls, value: str) -> str:
-        if not SCOPE_PATH_RE.match(value):
+        if not SCOPE_PATH_RE.fullmatch(value):
             raise ValueError("Invalid scope_path")
         return value
 
@@ -825,7 +813,7 @@ class ConstraintPackage(StrictModel):
     @field_validator("scope_path")
     @classmethod
     def _check_scope_path(cls, value: str) -> str:
-        if not SCOPE_PATH_RE.match(value):
+        if not SCOPE_PATH_RE.fullmatch(value):
             raise ValueError("Invalid scope_path")
         return value
 

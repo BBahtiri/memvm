@@ -578,6 +578,106 @@ class TestCoreModels(unittest.TestCase):
         )
         self.assertEqual(job.max_attempts, 10)
 
+    def test_validation_regexes_reject_trailing_newlines(self):
+        digest = "sha256:" + "a" * 64
+        # Direct exported regex .match() checks
+        from memvm.core.models import (
+            CURRENCY_RE,
+            IDENTIFIER_RE,
+            PRECONDITION_FIELD_RE,
+            SCOPE_PATH_RE,
+            SHA256_DIGEST_RE,
+            TOOL_NAME_RE,
+        )
+
+        for regex, sample in [
+            (SCOPE_PATH_RE, "base\n"),
+            (SCOPE_PATH_RE, "base/tool:refund.reserve/workflow:wf1/tenant:acme\n"),
+            (TOOL_NAME_RE, "refund.reserve\n"),
+            (CURRENCY_RE, "USD\n"),
+            (SHA256_DIGEST_RE, digest + "\n"),
+            (PRECONDITION_FIELD_RE, "region\n"),
+            (IDENTIFIER_RE, "src-1\n"),
+        ]:
+            with self.subTest(regex=regex.pattern, sample=sample):
+                self.assertIsNone(regex.match(sample))
+
+        # Model-level rejections for trailing newlines
+        for bad_eval in [
+            {"tool": "refund.reserve\n", "currency": "USD", "amount_minor": 100},
+            {"tool": "refund.reserve", "currency": "USD\n", "amount_minor": 100},
+            {
+                "tool": "refund.reserve",
+                "currency": "USD",
+                "scope_path": "base\n",
+                "amount_minor": 100,
+            },
+            {
+                "tool": "refund.reserve",
+                "currency": "USD",
+                "tool_schema_digest": digest + "\n",
+                "amount_minor": 100,
+            },
+        ]:
+            with self.subTest(bad_eval=bad_eval):
+                with self.assertRaises(PydanticValidationError):
+                    EvaluationRequest.model_validate(bad_eval)
+
+        with self.assertRaises(PydanticValidationError):
+            RuleInput.model_validate(
+                {
+                    "source_id": "src-1\n",
+                    "source_revision": 1,
+                    "tool": "refund.reserve",
+                    "currency": "USD",
+                    "operator": "GTE",
+                    "action": "SUGGEST_REVIEW",
+                }
+            )
+        with self.assertRaises(PydanticValidationError):
+            PreconditionClause(field="region\n", operator="EQ", value="EU")
+
+    def test_utc_datetime_rejects_numeric_epoch_strings_and_preserves_schema(self):
+        for bad_ts in (
+            "1700000000",
+            "1700000000.5",
+            "2026-12-26",
+            "2026-12-26T12:00:00",
+            1700000000,
+            1700000000.5,
+            True,
+            False,
+        ):
+            with self.subTest(bad_ts=bad_ts):
+                with self.assertRaises(PydanticValidationError):
+                    SourcePublishRequest.model_validate(
+                        {
+                            "revision": 1,
+                            "threshold_minor": 5000,
+                            "valid_until": bad_ts,
+                        }
+                    )
+
+        schema = SourcePublishRequest.model_json_schema()
+        self.assertEqual(
+            schema["properties"]["valid_until"],
+            {"format": "date-time", "title": "Valid Until", "type": "string"},
+        )
+
+    def test_safe_text_rejects_zero_arg_lambda_and_subprocess_calls(self):
+        for dangerous in (
+            "lambda: 1",
+            "lambda *args: 1",
+            "subprocess.run(['id'])",
+            "subprocess.check_output('id')",
+            "subprocess.Popen(['sh'])",
+        ):
+            with self.subTest(dangerous=dangerous):
+                with self.assertRaises(PydanticValidationError):
+                    PreconditionClause(field="note", operator="EQ", value=dangerous)
+                with self.assertRaises(PydanticValidationError):
+                    SourceMetadata(description=dangerous)
+
 
 if __name__ == "__main__":
     unittest.main()
