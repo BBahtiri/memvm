@@ -75,7 +75,13 @@ def _sanitize_pydantic_errors(errors: Sequence[dict[str, Any]]) -> str:
                         seg_str if _SAFE_LOC_SEGMENT_RE.fullmatch(seg_str) else "<field>"
                     )
         loc_text = ".".join(loc_parts) if loc_parts else "arguments"
-        msg = str(err.get("msg", err_type)).split("\n", 1)[0][:180]
+        raw_msg = str(err.get("msg", err_type))
+        if err_type == "json_invalid":
+            msg = "Malformed JSON input"
+        elif "Invalid isoformat string" in raw_msg:
+            msg = "Invalid RFC3339 timestamp format"
+        else:
+            msg = raw_msg.split("\n", 1)[0][:180]
         summaries.append(f"{loc_text}: {msg}")
     return "Invalid tool arguments: " + "; ".join(summaries) if summaries else "Invalid tool arguments"
 
@@ -536,7 +542,7 @@ class MCPStdioServer:
 
         try:
             message = json.loads(stripped, parse_constant=_reject_non_finite_json)
-        except (json.JSONDecodeError, ValueError) as exc:
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             self._log_stderr("mcp.parse_error", error_type=type(exc).__name__)
             err = self._jsonrpc_error(None, -32700, "Parse error")
             return json.dumps(err, separators=(",", ":"), ensure_ascii=False, allow_nan=False)

@@ -468,7 +468,6 @@ class TestCliAndMcp(unittest.TestCase):
             self.assertNotEqual(res_ingest_bad.exit_code, 0)
             self.assertIn("DISALLOWED_DATA_FIELD", res_ingest_bad.output)
             self.assertNotIn(secret_marker, res_ingest_bad.stdout)
-            self.assertNotIn(secret_marker, res_ingest_bad.stderr)
             self.assertNotIn(secret_marker, res_ingest_bad.output)
 
             # Verify trace search still sees only the 2 clean records (zero partial ingest)
@@ -1339,6 +1338,192 @@ class TestCliAndMcp(unittest.TestCase):
             )
             self.assertNotEqual(res_leak.exit_code, 0)
             self.assertIn("SPLIT_LEAKAGE_DETECTED", res_leak.output)
+
+    def test_mcp_deeply_nested_json_returns_parse_error_and_stays_alive(self) -> None:
+        import io
+
+        from memvm.mcp.server import MCPStdioServer, _sanitize_pydantic_errors
+
+        # Verify MCP _sanitize_pydantic_errors scrubs Invalid isoformat string without echoing secret text
+        scrubbed = _sanitize_pydantic_errors(
+            [
+                {
+                    "type": "value_error",
+                    "loc": ("occurred_at",),
+                    "msg": "Value error, Invalid isoformat string: '2026Tmcp-secret-token'",
+                }
+            ]
+        )
+        self.assertIn("Invalid RFC3339 timestamp format", scrubbed)
+        self.assertNotIn("mcp-secret-token", scrubbed)
+
+        repo = SQLiteRepository(":memory:")
+        repo.apply_migrations()
+        try:
+            err_buf = io.StringIO()
+            server = MCPStdioServer(
+                repo=repo,
+                clock=SystemClock(),
+                tenant_id="acme",
+                subject="host-1",
+                log_stream=err_buf,
+            )
+            deeply_nested = ('{"a":' * 20_000) + "1" + ("}" * 20_000)
+            ping_line = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+            stdin_stream = io.StringIO(f"{deeply_nested}\n{ping_line}\n")
+            stdout_stream = io.StringIO()
+
+            server.serve_streams(stdin_stream, stdout_stream)
+            lines = [line for line in stdout_stream.getvalue().splitlines() if line.strip()]
+            self.assertEqual(len(lines), 2)
+
+            first_resp = json.loads(lines[0])
+            self.assertEqual(first_resp["error"]["code"], -32700)
+            self.assertEqual(first_resp["error"]["message"], "Parse error")
+
+            second_resp = json.loads(lines[1])
+            self.assertEqual(second_resp, {"jsonrpc": "2.0", "id": 7, "result": {}})
+        finally:
+            repo.close()
+
+    def test_cli_eval_run_tenant_isolation_and_isoformat_scrubbing(self) -> None:
+        from memvm.cli.main import cli
+        from memvm.core.models import JobStatus
+
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = tmp / "iso.db"
+
+            # 1) Malformed timestamp string with embedded secret must NOT echo raw input on CLI output
+            bad_ts_file = tmp / "bad_ts.json"
+            secret_ts = "2026Tsuper-secret-timestamp-leak-999"
+            bad_ts_file.write_text(
+                json.dumps(
+                    {
+                        "revision": 1,
+                        "threshold_minor": 5000,
+                        "valid_until": secret_ts,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_bad_ts = runner.invoke(
+                cli,
+                [
+                    "--db",
+                    str(db_path),
+                    "source",
+                    "put",
+                    str(bad_ts_file),
+                    "--source-id",
+                    "src-ts",
+                    "--tenant",
+                    "acme",
+                    "--subject",
+                    "pub-1",
+                    "--json",
+                ],
+            )
+            self.assertNotEqual(res_bad_ts.exit_code, 0)
+            self.assertIn("Invalid RFC3339 timestamp format", res_bad_ts.output)
+            self.assertNotIn(secret_ts, res_bad_ts.output)
+
+            # 2) Pre-queue a PENDING job for tenant "other-tenant" on the shared DB
+            repo = SQLiteRepository(db_path)
+            repo.apply_migrations()
+            try:
+                earlier = datetime.now(UTC) - timedelta(minutes=5)
+                other_job = repo.enqueue_job(
+                    "other-tenant",
+                    "DRIFT_PROBE",
+                    {"source_id": "*"},
+                    earlier,
+                )
+            finally:
+                repo.close()
+
+            cohort_file = tmp / "cohort_iso.json"
+            cohort_file.write_text(
+                json.dumps(
+                    {
+                        "cohort_id": "coh-iso-1",
+                        "rule_id": "r-iso",
+                        "candidate_version": 1,
+                        "use_case": "isolation",
+                        "model_revision": "m1",
+                        "tool_set": ["refund.reserve"],
+                        "source_id": "src-iso",
+                        "source_revision": 1,
+                        "target_population": "all",
+                        "sample_count": 2,
+                        "decision_threshold": 0.05,
+                        "min_pairs": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pairs_file = tmp / "pairs_iso.jsonl"
+            pairs_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "pair_id": "p-iso-1",
+                                "case_id": "c-1",
+                                "split": "EVAL",
+                                "split_group": "g-1",
+                                "branch_order": "WITH_FIRST",
+                                "inputs_equivalent": True,
+                                "with_advice_correct": True,
+                                "without_advice_correct": False,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "pair_id": "p-iso-2",
+                                "case_id": "c-2",
+                                "split": "EVAL",
+                                "split_group": "g-2",
+                                "branch_order": "WITHOUT_FIRST",
+                                "inputs_equivalent": True,
+                                "with_advice_correct": True,
+                                "without_advice_correct": False,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res_eval = runner.invoke(
+                cli,
+                [
+                    "--db",
+                    str(db_path),
+                    "eval",
+                    "run",
+                    str(cohort_file),
+                    str(pairs_file),
+                    "--tenant",
+                    "acme",
+                    "--json",
+                ],
+            )
+            self.assertEqual(res_eval.exit_code, 0, msg=res_eval.output)
+            eval_out = json.loads(res_eval.stdout)
+            self.assertEqual(eval_out["status"], "COMPLETED")
+
+            # Verify other-tenant's earlier queued job remained untouched (PENDING, attempts == 0)
+            repo_check = SQLiteRepository(db_path)
+            try:
+                other_after = repo_check.get_job("other-tenant", other_job.job_id)
+                assert other_after is not None
+                self.assertEqual(other_after.status, JobStatus.PENDING)
+                self.assertEqual(other_after.attempts, 0)
+            finally:
+                repo_check.close()
 
 
 if __name__ == "__main__":

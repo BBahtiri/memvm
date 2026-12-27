@@ -41,11 +41,12 @@ from memvm.core.models import (
     SecurityRejectionRecord,
     SourcePublishRequest,
     SourceRevisionRecord,
+    StrictDelaySeconds,
     StrictLiftThresholdFloat,
     StrictModel,
-    StrictNonNegFloat,
-    StrictNonNegInt64,
+    StrictNonNegInt32,
     StrictPositiveInt,
+    StrictPositiveInt32,
     StrictUnitFloat,
     TransitionRecord,
     TransitionRequest,
@@ -189,9 +190,9 @@ class CohortRecord(StrictModel):
     source_id: str
     source_revision: StrictPositiveInt
     target_population: str
-    sample_count: StrictPositiveInt
+    sample_count: StrictPositiveInt32
     decision_threshold: StrictLiftThresholdFloat
-    min_pairs: StrictPositiveInt
+    min_pairs: StrictPositiveInt32
     status: CohortStatus
     summary: dict[str, Any] | None = None
     created_by: str
@@ -209,7 +210,7 @@ class CohortPairsResponse(StrictModel):
     """Response for POST /v1/cohorts/{cohort_id}/pairs."""
 
     cohort_id: str
-    added: StrictNonNegInt64
+    added: StrictNonNegInt32
 
 
 class CohortFinalizeResponse(StrictModel):
@@ -235,7 +236,7 @@ class PawlTrialResponse(StrictModel):
     outcome_recorded: bool
     reward: StrictUnitFloat | None = None
     critical_regression: bool
-    outcome_delay_s: StrictNonNegFloat
+    outcome_delay_s: StrictDelaySeconds
     recorded_at: UTCDateTime | None = None
     outcome_matured_at: UTCDateTime | None = None
     check_job_id: str | None = None
@@ -514,18 +515,14 @@ def build_v1_router(ctx: ApiContext) -> APIRouter:
         principal: _HostPrincipal,
     ) -> EvaluationResponse:
         t0 = time.perf_counter()
-        result = ctx.evaluator.evaluate(principal.tenant_id, req)
+        result, source_created_at = ctx.evaluator.evaluate_with_metadata(principal.tenant_id, req)
         duration_ms = (time.perf_counter() - t0) * 1000.0
 
         ctx.metrics.inc_evaluation(result.decision.value, result.reason.value)
         ctx.metrics.observe_evaluation_ms(duration_ms)
-        if result.source_id is not None and result.source_revision is not None:
-            src_rev = ctx.repo.get_source_revision(
-                principal.tenant_id, result.source_id, result.source_revision
-            )
-            if src_rev is not None:
-                age_s = max(0.0, (result.evaluated_at - src_rev.created_at).total_seconds())
-                ctx.metrics.observe_source_age_seconds(age_s)
+        if source_created_at is not None:
+            age_s = max(0.0, (result.evaluated_at - source_created_at).total_seconds())
+            ctx.metrics.observe_source_age_seconds(age_s)
         return result
 
     # 7. POST /v1/events [event_producer]

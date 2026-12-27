@@ -144,6 +144,19 @@ class EvaluationWorker:
         self._process_job(job)
         return True
 
+    def run_job(self, tenant_id: str, job_id: str) -> bool:
+        """Claim and execute ONLY the specified tenant-scoped job if currently due."""
+        job = self.repo.lease_job_for_tenant(
+            tenant_id=tenant_id,
+            job_id=job_id,
+            now=self.clock.now(),
+            lease_seconds=self.lease_seconds,
+        )
+        if job is None:
+            return False
+        self._process_job(job)
+        return True
+
     def run_until_idle(self, max_jobs: int = 100) -> int:
         """Drain due jobs sequentially until the queue is idle or ``max_jobs`` are processed."""
         if type(max_jobs) is not int or max_jobs < 0:
@@ -168,8 +181,14 @@ class EvaluationWorker:
             raise ValueError("poll_interval_s must be a non-negative finite number")
 
         while stop_event is None or not stop_event.is_set():
-            if self.run_once():
-                continue
+            try:
+                if self.run_once():
+                    continue
+            except Exception as exc:  # noqa: BLE001 - keep daemon alive across transient poll/DB faults
+                emit_structured_log(
+                    "worker.loop.error",
+                    error_type=type(exc).__name__,
+                )
             if stop_event is not None:
                 if stop_event.wait(timeout=interval):
                     break

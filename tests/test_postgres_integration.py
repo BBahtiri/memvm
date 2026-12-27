@@ -16,7 +16,11 @@ from typing import Any
 
 from memvm.core.canonical import sha256_digest
 from memvm.core.errors import ConflictError
+from memvm.core.evaluator import RuleEvaluator
 from memvm.core.models import (
+    EvaluationDecision,
+    EvaluationReason,
+    EvaluationRequest,
     EventEnvelope,
     JobStatus,
     RawTraceRecord,
@@ -26,7 +30,7 @@ from memvm.core.models import (
     TransitionRequest,
 )
 from memvm.storage.postgres import PostgresRepository
-from memvm.storage.protocol import JobEffectBatch
+from memvm.storage.protocol import FakeClock, JobEffectBatch
 
 
 def _noop_inherit(*_args: Any) -> None:
@@ -511,6 +515,228 @@ class TestPostgresConcurrencyIntegration(unittest.TestCase):
         self.assertEqual(completed.status, JobStatus.COMPLETED)
         self.assertIsNone(completed.lease_token)
         self.assertIsNone(completed.lease_expires_at)
+
+    def test_gate_m01_postgres_microsecond_expiry_and_live_drift_sibling(self) -> None:
+        """Verify M-01 microsecond TIMESTAMPTZ expiry and live drift 5000 -> 8000 with sibling survival."""
+        src_main = f"src-m01-main-{uuid.uuid4().hex[:8]}"
+        src_sib = f"src-m01-sib-{uuid.uuid4().hex[:8]}"
+        rule_main = f"rule-m01-main-{uuid.uuid4().hex[:8]}"
+        rule_sib = f"rule-m01-sib-{uuid.uuid4().hex[:8]}"
+
+        valid_until = datetime(2027, 6, 15, 12, 0, 0, 500_000, tzinfo=UTC)
+        far_future = valid_until + timedelta(days=365)
+
+        req_main_v1 = SourcePublishRequest(
+            revision=1, threshold_minor=5000, valid_until=valid_until
+        )
+        self.repo1.publish_source_atomic(
+            self.tenant_id,
+            src_main,
+            req_main_v1,
+            sha256_digest(req_main_v1.model_dump(mode="json")),
+            "pub-1",
+            self.now,
+        )
+        req_sib_v1 = SourcePublishRequest(
+            revision=1, threshold_minor=3000, valid_until=far_future
+        )
+        self.repo1.publish_source_atomic(
+            self.tenant_id,
+            src_sib,
+            req_sib_v1,
+            sha256_digest(req_sib_v1.model_dump(mode="json")),
+            "pub-1",
+            self.now,
+        )
+
+        # Compile and activate main rule (rev 1, threshold 5000) and independent sibling rule (threshold 3000)
+        self.repo1.compile_rule_atomic(
+            self.tenant_id,
+            rule_main,
+            1,
+            RuleInput(
+                source_id=src_main,
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator="GTE",
+                scope_path="base",
+            ),
+            "pub-1",
+            self.now,
+            _noop_inherit,
+        )
+        self.repo1.compile_rule_atomic(
+            self.tenant_id,
+            rule_sib,
+            1,
+            RuleInput(
+                source_id=src_sib,
+                source_revision=1,
+                tool="orders.cancel",
+                currency="USD",
+                operator="GTE",
+                scope_path="base",
+            ),
+            "pub-1",
+            self.now,
+            _noop_inherit,
+        )
+        tr_act = TransitionRequest(
+            expected_state="SHADOW", target_state="ACTIVE", review_id="rev-m01-act"
+        )
+        tr_digest = sha256_digest(tr_act.model_dump(mode="json"))
+        self.repo1.apply_transition_atomic(
+            self.tenant_id,
+            rule_main,
+            1,
+            "tx-m01-main-v1",
+            tr_act,
+            tr_digest,
+            "reviewer-1",
+            self.now,
+            _noop_inherit,
+        )
+        self.repo1.apply_transition_atomic(
+            self.tenant_id,
+            rule_sib,
+            1,
+            "tx-m01-sib-v1",
+            tr_act,
+            tr_digest,
+            "reviewer-1",
+            self.now,
+            _noop_inherit,
+        )
+
+        # Microsecond boundary checks on real PostgreSQL TIMESTAMPTZ
+        clock = FakeClock(valid_until - timedelta(microseconds=1))
+        evaluator = RuleEvaluator(repo=self.repo1, clock=clock)
+        eval_req = EvaluationRequest(
+            rule_id=rule_main,
+            tool="refund.reserve",
+            currency="USD",
+            amount_minor=5000,
+        )
+
+        res_before = evaluator.evaluate(self.tenant_id, eval_req)
+        self.assertEqual(res_before.decision, EvaluationDecision.SUGGEST_REVIEW)
+        self.assertEqual(res_before.reason, EvaluationReason.MATCH)
+        self.assertEqual(res_before.threshold_minor, 5000)
+        self.assertFalse(res_before.drift_probe_triggered)
+
+        clock.set(valid_until)
+        res_exact = evaluator.evaluate(self.tenant_id, eval_req)
+        self.assertEqual(res_exact.decision, EvaluationDecision.NO_ADVICE)
+        self.assertEqual(res_exact.reason, EvaluationReason.STALE)
+        self.assertTrue(res_exact.drift_probe_triggered)
+
+        clock.set(valid_until + timedelta(microseconds=1))
+        res_after = evaluator.evaluate(self.tenant_id, eval_req)
+        self.assertEqual(res_after.decision, EvaluationDecision.NO_ADVICE)
+        self.assertEqual(res_after.reason, EvaluationReason.STALE)
+        self.assertTrue(res_after.drift_probe_triggered)
+
+        # Live drift 5000 -> 8000 quarantines main rule v1 while active sibling survives untouched
+        clock.set(valid_until - timedelta(minutes=10))
+        req_main_v2 = SourcePublishRequest(
+            revision=2, threshold_minor=8000, valid_until=far_future
+        )
+        drift_res = self.repo2.publish_source_atomic(
+            self.tenant_id,
+            src_main,
+            req_main_v2,
+            sha256_digest(req_main_v2.model_dump(mode="json")),
+            "pub-2",
+            clock.now(),
+        )
+        self.assertTrue(drift_res.created)
+        self.assertEqual(
+            {(q["rule_id"], q["version"]) for q in drift_res.quarantined_rules},
+            {(rule_main, 1)},
+        )
+
+        # Main rule v1 is now QUARANTINED; scoped eval fails closed (STALE)
+        main_v1_after = self.repo1.get_rule_version(self.tenant_id, rule_main, 1)
+        assert main_v1_after is not None
+        self.assertEqual(main_v1_after.state, RuleState.QUARANTINED)
+        scoped_stale = evaluator.evaluate(
+            self.tenant_id,
+            EvaluationRequest(tool="refund.reserve", currency="USD", amount_minor=7000),
+        )
+        self.assertEqual(scoped_stale.decision, EvaluationDecision.NO_ADVICE)
+        self.assertEqual(scoped_stale.reason, EvaluationReason.STALE)
+
+        # Independent sibling remains ACTIVE and continues advising cleanly
+        sib_after = self.repo1.get_rule_version(self.tenant_id, rule_sib, 1)
+        assert sib_after is not None
+        self.assertEqual(sib_after.state, RuleState.ACTIVE)
+        sib_eval = evaluator.evaluate(
+            self.tenant_id,
+            EvaluationRequest(
+                rule_id=rule_sib,
+                tool="orders.cancel",
+                currency="USD",
+                amount_minor=3000,
+            ),
+        )
+        self.assertEqual(sib_eval.decision, EvaluationDecision.SUGGEST_REVIEW)
+        self.assertEqual(sib_eval.reason, EvaluationReason.MATCH)
+        self.assertEqual(sib_eval.threshold_minor, 3000)
+
+        # Recompile + activate v2 bound to rev 2 (threshold 8000) -> 7000 BELOW, 8000 MATCH
+        self.repo1.compile_rule_atomic(
+            self.tenant_id,
+            rule_main,
+            2,
+            RuleInput(
+                source_id=src_main,
+                source_revision=2,
+                tool="refund.reserve",
+                currency="USD",
+                operator="GTE",
+                scope_path="base",
+            ),
+            "pub-2",
+            clock.now(),
+            _noop_inherit,
+        )
+        self.repo1.apply_transition_atomic(
+            self.tenant_id,
+            rule_main,
+            2,
+            "tx-m01-main-v2",
+            tr_act,
+            tr_digest,
+            "reviewer-2",
+            clock.now(),
+            _noop_inherit,
+        )
+        res_7000 = evaluator.evaluate(
+            self.tenant_id,
+            EvaluationRequest(
+                rule_id=rule_main,
+                tool="refund.reserve",
+                currency="USD",
+                amount_minor=7000,
+            ),
+        )
+        self.assertEqual(res_7000.decision, EvaluationDecision.NO_ADVICE)
+        self.assertEqual(res_7000.reason, EvaluationReason.BELOW)
+        self.assertEqual(res_7000.threshold_minor, 8000)
+
+        res_8000 = evaluator.evaluate(
+            self.tenant_id,
+            EvaluationRequest(
+                rule_id=rule_main,
+                tool="refund.reserve",
+                currency="USD",
+                amount_minor=8000,
+            ),
+        )
+        self.assertEqual(res_8000.decision, EvaluationDecision.SUGGEST_REVIEW)
+        self.assertEqual(res_8000.reason, EvaluationReason.MATCH)
+        self.assertEqual(res_8000.threshold_minor, 8000)
 
 
 if __name__ == "__main__":

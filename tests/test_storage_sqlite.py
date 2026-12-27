@@ -18,6 +18,7 @@ from memvm.core.errors import (
 )
 from memvm.core.models import (
     EventEnvelope,
+    JobStatus,
     PairRecordInput,
     PawlCertificateRecord,
     PawlExperimentRecord,
@@ -1444,6 +1445,106 @@ class TestSQLiteStorage(unittest.TestCase):
         with self.assertRaises(ValidationError) as ctx:
             self.repo.enqueue_job("acme", "DRIFT_PROBE", {}, self.now, max_attempts=0)
         self.assertEqual(ctx.exception.code, "INVALID_WORKER_JOB")
+
+    def test_fail_job_eval_cohort_failed_transition_fencing_and_lease_job_for_tenant(self) -> None:
+        # 1) Create and seal two cohorts; test fenced failure after lease expiry leaves cohort SEALED
+        for cid in ("coh-rej", "coh-park", "coh-expired"):
+            self.repo.create_cohort(
+                "acme",
+                {
+                    "cohort_id": cid,
+                    "rule_id": "r-1",
+                    "candidate_version": 1,
+                    "use_case": "uc",
+                    "model_revision": "m1",
+                    "tool_set": ["refund.reserve"],
+                    "source_id": "src-1",
+                    "source_revision": 1,
+                    "target_population": "all",
+                    "sample_count": 10,
+                    "decision_threshold": 0.05,
+                    "min_pairs": 1,
+                    "created_by": "rev-1",
+                    "created_at": self.now,
+                    "updated_at": self.now,
+                },
+            )
+
+        job_rej = self.repo.finalize_cohort_atomic("acme", "coh-rej", self.now)
+        job_park = self.repo.finalize_cohort_atomic("acme", "coh-park", self.now)
+        job_exp = self.repo.finalize_cohort_atomic("acme", "coh-expired", self.now)
+        other_job = self.repo.enqueue_job("beta", "DRIFT_PROBE", {"source_id": "*"}, self.now)
+
+        # Wrong tenant cannot claim acme's job via lease_job_for_tenant
+        self.assertIsNone(self.repo.lease_job_for_tenant("beta", job_rej.job_id, self.now, 30))
+
+        # Targeted tenant lease claims ONLY job_rej while leaving other tenants' jobs PENDING
+        leased_rej = self.repo.lease_job_for_tenant("acme", job_rej.job_id, self.now, 30)
+        assert leased_rej is not None and leased_rej.lease_token is not None
+        self.assertEqual(leased_rej.job_id, job_rej.job_id)
+        other_still = self.repo.get_job("beta", other_job.job_id)
+        assert other_still is not None
+        self.assertEqual(other_still.status, JobStatus.PENDING)
+
+        # Permanent reject transitions SEALED cohort -> FAILED atomically with sanitized error_code
+        st_rej = self.repo.fail_job(
+            "acme",
+            job_rej.job_id,
+            leased_rej.lease_token,
+            "SPLIT_LEAKAGE_DETECTED: Split leakage across TRAIN and EVAL",
+            None,
+            True,
+            self.now + timedelta(seconds=1),
+        )
+        self.assertEqual(st_rej, "REJECTED")
+        coh_rej = self.repo.get_cohort("acme", "coh-rej")
+        assert coh_rej is not None
+        self.assertEqual(coh_rej["status"], "FAILED")
+        self.assertEqual(coh_rej["summary"]["error_code"], "SPLIT_LEAKAGE_DETECTED")
+
+        # Expired lease on fail_job rolls back and leaves cohort SEALED
+        leased_exp = self.repo.lease_job_for_tenant("acme", job_exp.job_id, self.now, 10)
+        assert leased_exp is not None and leased_exp.lease_token is not None
+        st_exp = self.repo.fail_job(
+            "acme",
+            job_exp.job_id,
+            leased_exp.lease_token,
+            "SPLIT_LEAKAGE_DETECTED: late worker",
+            None,
+            True,
+            self.now + timedelta(seconds=10),
+        )
+        self.assertIsNone(st_exp)
+        coh_exp = self.repo.get_cohort("acme", "coh-expired")
+        assert coh_exp is not None
+        self.assertEqual(coh_exp["status"], "SEALED")
+        self.assertIsNone(coh_exp["summary"])
+
+        # Exhausting max_attempts (10) parks EVAL_COHORT and atomically transitions cohort -> FAILED
+        t = self.now
+        for attempt in range(1, 11):
+            leased_p = self.repo.lease_job_for_tenant("acme", job_park.job_id, t, 30)
+            assert leased_p is not None and leased_p.lease_token is not None
+            st_p = self.repo.fail_job(
+                "acme",
+                job_park.job_id,
+                leased_p.lease_token,
+                f"RuntimeError: password=secret-leak-{attempt}",
+                0.0,
+                False,
+                t + timedelta(seconds=1),
+            )
+            t = t + timedelta(seconds=2)
+            coh_p = self.repo.get_cohort("acme", "coh-park")
+            assert coh_p is not None
+            if attempt < 10:
+                self.assertEqual(st_p, "PENDING")
+                self.assertEqual(coh_p["status"], "SEALED")
+            else:
+                self.assertEqual(st_p, "PARKED")
+                self.assertEqual(coh_p["status"], "FAILED")
+                self.assertEqual(coh_p["summary"]["error_code"], "EVAL_COHORT_PARKED")
+                self.assertNotIn("secret-leak", str(coh_p["summary"]))
 
 
 if __name__ == "__main__":

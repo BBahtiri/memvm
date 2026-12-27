@@ -1766,6 +1766,251 @@ class TestApiV1(unittest.TestCase):
                 self.assertEqual(len(rejs), expected_count)
                 self.assertTrue(all(r.reason_code == "INVALID_RULE_INPUT" for r in rejs))
 
+    def test_deeply_nested_jwt_and_event_data_and_middleware_error_envelope(self) -> None:
+        import base64
+
+        from memvm.auth.principal import _parse_json_object
+        from memvm.core.errors import UnauthorizedError
+
+        # 1) Deeply nested JWT header (20k levels) returns HTTP 401 JSON envelope (never 500)
+        nested_raw = (b'{"a":' * 20_000) + b"1" + (b"}" * 20_000)
+        nested_b64 = base64.urlsafe_b64encode(nested_raw).rstrip(b"=").decode("ascii")
+        resp_jwt = self.client.get(
+            "/v1/sources/s-nested",
+            headers={"Authorization": f"Bearer {nested_b64}.e30.sig"},
+        )
+        self._assert_error_envelope(resp_jwt, status_code=401, code="INVALID_TOKEN")
+
+        # Direct _parse_json_object also converts RecursionError into UnauthorizedError(INVALID_TOKEN)
+        with self.assertRaises(UnauthorizedError) as uctx:
+            _parse_json_object(nested_raw, "header")
+        self.assertEqual(uctx.exception.code, "INVALID_TOKEN")
+
+        # 2) Unexpected exception inside auth verifier yields uniform 500 JSON envelope without secrets
+        class _ExplodingVerifier:
+            def authenticate(self, _headers: Any) -> Any:
+                raise RuntimeError("secret-db-password-must-not-leak")
+
+        broken_app = create_app(
+            repo=self.repo,
+            auth_verifier=_ExplodingVerifier(),
+            clock=self.clock,
+        )
+        broken_client = ASGITestClient(broken_app)
+        try:
+            resp_500 = broken_client.get("/v1/sources/s-any")
+            self.assertEqual(resp_500.status_code, 500)
+            self.assertEqual(
+                resp_500.json(),
+                {"error": {"code": "INTERNAL_ERROR", "message": "Internal server error"}},
+            )
+            self.assertNotIn("secret-db-password-must-not-leak", resp_500.text)
+        finally:
+            broken_client.close()
+
+        # 3) Deeply nested event.data (500 and 1200 levels) returns HTTP 422 INVALID_EVENT_DATA
+        prod_headers = {
+            **self._auth(subject="prod-1", roles=["event_producer"], producer="case_adapter"),
+            "Content-Type": "application/json",
+        }
+        for seq, depth in ((1, 500), (2, 1200)):
+            with self.subTest(depth=depth):
+                raw_body = (
+                    '{"v":1,"tenant_id":"acme","producer":"case_adapter",'
+                    '"stream_id":"stream-nest","seq":'
+                    + str(seq)
+                    + ',"event_id":"evt-nest-'
+                    + str(depth)
+                    + '","run_id":"run-nest","occurred_at":"2026-12-26T12:00:00Z",'
+                    '"type":"tool.observed","data":'
+                    + ('{"a":' * depth)
+                    + "1"
+                    + ("}" * depth)
+                    + "}"
+                )
+                resp_ev = self.client.request(
+                    "POST",
+                    "/v1/events",
+                    headers=prod_headers,
+                    content=raw_body.encode("utf-8"),
+                )
+                self._assert_error_envelope(resp_ev, status_code=422, code="INVALID_EVENT_DATA")
+
+    def test_pawl_trial_huge_outcome_delay_and_cohort_int32_overflow_return_422(self) -> None:
+        rev = self._auth(subject="rev-1", roles=["reviewer"])
+
+        # 1) PAWL experiment + trial with outcome_delay_s = 1e20 -> HTTP 422 (not 500 OverflowError)
+        exp_resp = self.client.post(
+            "/v1/pawl/experiments",
+            json={
+                "experiment_id": "exp-delay-http",
+                "subject_kind": "SKILL",
+                "subject_id": "skill-delay-http",
+                "subject_revision_digest": "sha256:" + "d" * 64,
+                "mode": "PAIRED",
+                "evaluator_version": "v1",
+                "assignment_policy": "all",
+            },
+            headers=rev,
+        )
+        self.assertEqual(exp_resp.status_code, 201, exp_resp.text)
+
+        trial_resp = self.client.post(
+            "/v1/pawl/experiments/exp-delay-http/trials",
+            json={
+                "trial_id": "t-overflow",
+                "assignment_seq": 1,
+                "baseline_score": 0.5,
+                "reward": 0.9,
+                "outcome_delay_s": 1e20,
+            },
+            headers=rev,
+        )
+        self._assert_error_envelope(trial_resp, status_code=422, code="VALIDATION_ERROR")
+
+        # 2) POST /v1/cohorts with sample_count > 32-bit PostgreSQL INT max -> HTTP 422
+        coh_resp = self.client.post(
+            "/v1/cohorts",
+            json={
+                "cohort_id": "coh-overflow",
+                "rule_id": "r-1",
+                "candidate_version": 1,
+                "use_case": "overflow-test",
+                "model_revision": "m1",
+                "tool_set": ["refund.reserve"],
+                "source_id": "src-1",
+                "source_revision": 1,
+                "target_population": "all",
+                "sample_count": 5_000_000_000,
+                "decision_threshold": 0.05,
+                "min_pairs": 20,
+            },
+            headers=rev,
+        )
+        self._assert_error_envelope(coh_resp, status_code=422, code="VALIDATION_ERROR")
+
+        # 3) POST /v1/pawl/experiments with min_samples > 32-bit INT max -> HTTP 422
+        exp_over = self.client.post(
+            "/v1/pawl/experiments",
+            json={
+                "experiment_id": "exp-int32-over",
+                "subject_kind": "SKILL",
+                "subject_id": "skill-int32",
+                "subject_revision_digest": "sha256:" + "e" * 64,
+                "mode": "PAIRED",
+                "evaluator_version": "v1",
+                "assignment_policy": "all",
+                "min_samples": 5_000_000_000,
+            },
+            headers=rev,
+        )
+        self._assert_error_envelope(exp_over, status_code=422, code="VALIDATION_ERROR")
+
+    def test_post_evaluations_performs_single_snapshot_read_and_records_source_age(self) -> None:
+        pub = self._auth(subject="pub-1", roles=["publisher"])
+        rev = self._auth(subject="rev-1", roles=["reviewer"])
+        host = self._auth(subject="host-1", roles=["host"])
+
+        self.assertEqual(
+            self.client.put(
+                "/v1/sources/s-one-read",
+                json={
+                    "revision": 1,
+                    "threshold_minor": 5000,
+                    "valid_until": "2030-01-01T00:00:00Z",
+                },
+                headers=pub,
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/v1/rules/r-one-read/versions/1",
+                json={
+                    "source_id": "s-one-read",
+                    "source_revision": 1,
+                    "tool": "refund.reserve",
+                    "currency": "USD",
+                    "operator": "GTE",
+                    "action": "SUGGEST_REVIEW",
+                },
+                headers=pub,
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/v1/rules/r-one-read/versions/1/transitions/tx-act-one",
+                json={
+                    "expected_state": "SHADOW",
+                    "target_state": "ACTIVE",
+                    "review_id": "rev-one",
+                },
+                headers=rev,
+            ).status_code,
+            200,
+        )
+
+        # Advance clock so source age is non-zero
+        self.clock.advance(120)
+
+        counts = {"direct": 0, "scoped": 0, "get_source_revision": 0}
+        orig_direct = self.repo.get_active_rule_snapshot
+        orig_scoped = self.repo.list_routing_candidates_snapshot
+        orig_get_sr = self.repo.get_source_revision
+
+        def _spy_direct(*args: Any, **kwargs: Any) -> Any:
+            counts["direct"] += 1
+            return orig_direct(*args, **kwargs)
+
+        def _spy_scoped(*args: Any, **kwargs: Any) -> Any:
+            counts["scoped"] += 1
+            return orig_scoped(*args, **kwargs)
+
+        def _spy_get_sr(*args: Any, **kwargs: Any) -> Any:
+            counts["get_source_revision"] += 1
+            return orig_get_sr(*args, **kwargs)
+
+        self.repo.get_active_rule_snapshot = _spy_direct  # type: ignore[method-assign]
+        self.repo.list_routing_candidates_snapshot = _spy_scoped  # type: ignore[method-assign]
+        self.repo.get_source_revision = _spy_get_sr  # type: ignore[method-assign]
+        try:
+            # Direct evaluation: 1 snapshot read, 0 get_source_revision calls
+            r_direct = self.client.post(
+                "/v1/evaluations",
+                json={
+                    "rule_id": "r-one-read",
+                    "tool": "refund.reserve",
+                    "currency": "USD",
+                    "amount_minor": 6000,
+                },
+                headers=host,
+            )
+            self.assertEqual(r_direct.status_code, 200, r_direct.text)
+            self.assertEqual(r_direct.json()["decision"], "SUGGEST_REVIEW")
+            self.assertEqual(counts, {"direct": 1, "scoped": 0, "get_source_revision": 0})
+
+            # Scoped evaluation: 1 snapshot read, STILL 0 get_source_revision calls
+            r_scoped = self.client.post(
+                "/v1/evaluations",
+                json={
+                    "tool": "refund.reserve",
+                    "currency": "USD",
+                    "amount_minor": 6000,
+                },
+                headers=host,
+            )
+            self.assertEqual(r_scoped.status_code, 200, r_scoped.text)
+            self.assertEqual(r_scoped.json()["decision"], "SUGGEST_REVIEW")
+            self.assertEqual(counts, {"direct": 1, "scoped": 1, "get_source_revision": 0})
+        finally:
+            self.repo.get_active_rule_snapshot = orig_direct  # type: ignore[method-assign]
+            self.repo.list_routing_candidates_snapshot = orig_scoped  # type: ignore[method-assign]
+            self.repo.get_source_revision = orig_get_sr  # type: ignore[method-assign]
+
+        metrics_text = self.client.get("/metrics").text
+        self.assertIn("memvm_source_age_seconds_count 2", metrics_text)
+
 
 if __name__ == "__main__":
     unittest.main()

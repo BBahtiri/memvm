@@ -662,16 +662,140 @@ class TestCoreModels(unittest.TestCase):
     def test_safe_text_rejects_zero_arg_lambda_and_subprocess_calls(self):
         for dangerous in (
             "lambda: 1",
+            "lambda X: X + 1",
             "lambda *args: 1",
             "subprocess.run(['id'])",
             "subprocess.check_output('id')",
             "subprocess.Popen(['sh'])",
+            "import os",
+            "import sys",
+            "from os import system",
+            "eval('1')",
+            "exec('x=1')",
+            "PowerShell -Command Get-Date",
+            "CMD.EXE /c dir",
         ):
             with self.subTest(dangerous=dangerous):
                 with self.assertRaises(PydanticValidationError):
                     PreconditionClause(field="note", operator="EQ", value=dangerous)
                 with self.assertRaises(PydanticValidationError):
                     SourceMetadata(description=dangerous)
+
+    def test_safe_text_accepts_benign_english_metadata_descriptions(self):
+        for benign in (
+            "Import tax threshold for EU orders",
+            "Order from US import desk",
+            "Refund policy for EU import duties",
+            "Escalation threshold from UK export desk",
+        ):
+            with self.subTest(benign=benign):
+                meta = SourceMetadata(description=benign)
+                self.assertEqual(meta.description, benign)
+
+    def test_int32_and_outcome_delay_bounds_match_postgres_schema(self):
+        with self.assertRaises(PydanticValidationError):
+            CohortCreateRequest(
+                cohort_id="c-over",
+                rule_id="r-1",
+                candidate_version=1,
+                use_case="uc",
+                model_revision="m1",
+                tool_set=["refund.reserve"],
+                source_id="src-1",
+                source_revision=1,
+                target_population="all",
+                sample_count=5_000_000_000,
+                min_pairs=20,
+            )
+        with self.assertRaises(PydanticValidationError):
+            CohortCreateRequest(
+                cohort_id="c-over-min",
+                rule_id="r-1",
+                candidate_version=1,
+                use_case="uc",
+                model_revision="m1",
+                tool_set=["refund.reserve"],
+                source_id="src-1",
+                source_revision=1,
+                target_population="all",
+                sample_count=100,
+                min_pairs=2_147_483_648,
+            )
+        with self.assertRaises(PydanticValidationError):
+            PawlExperimentCreateRequest(
+                experiment_id="exp-over",
+                subject_kind="RULE",
+                subject_id="r-1:v1",
+                subject_revision_digest="sha256:" + "a" * 64,
+                mode="PAIRED",
+                evaluator_version="v1",
+                assignment_policy="all",
+                min_samples=2_147_483_648,
+            )
+        # 64-bit resolved_prefix_seq stays allowed while 32-bit counters reject > INT32_MAX
+        ok_cert = PawlCertificateRecord(
+            certificate_id="cert-int32",
+            experiment_id="exp-1",
+            subject_kind="RULE",
+            subject_id="r-1:v1",
+            subject_revision_digest="sha256:" + "a" * 64,
+            decision="PROBATION",
+            sample_count=2_147_483_647,
+            resolved_prefix_seq=5_000_000_000,
+            pending_count=0,
+            unresolved_gaps=0,
+            ineligible_count=0,
+            critical_regressions=0,
+            alpha=0.05,
+            method="WSR_EB",
+            issued_at="2026-01-01T00:00:00Z",
+        )
+        self.assertEqual(ok_cert.resolved_prefix_seq, 5_000_000_000)
+        for counter_field in (
+            "sample_count",
+            "pending_count",
+            "unresolved_gaps",
+            "ineligible_count",
+            "critical_regressions",
+        ):
+            with self.subTest(counter_field=counter_field), self.assertRaises(
+                PydanticValidationError
+            ):
+                PawlCertificateRecord.model_validate(
+                    {
+                        **ok_cert.model_dump(mode="python"),
+                        counter_field: 2_147_483_648,
+                    }
+                )
+
+        with self.assertRaises(PydanticValidationError):
+            WorkerJobRecord(
+                job_id="j-1",
+                tenant_id="acme",
+                job_type="DRIFT_PROBE",
+                status="PENDING",
+                max_attempts=2_147_483_648,
+                available_at="2026-01-01T00:00:00Z",
+                created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:00Z",
+            )
+
+        # outcome_delay_s capped at 10 years (315_360_000s)
+        valid_trial = PawlTrialInput(
+            trial_id="t-ok",
+            assignment_seq=1,
+            baseline_score=0.5,
+            outcome_delay_s=315_360_000.0,
+        )
+        self.assertEqual(valid_trial.outcome_delay_s, 315_360_000.0)
+        for bad_delay in (315_360_001.0, 1e20):
+            with self.subTest(bad_delay=bad_delay), self.assertRaises(PydanticValidationError):
+                PawlTrialInput(
+                    trial_id="t-bad",
+                    assignment_seq=1,
+                    baseline_score=0.5,
+                    outcome_delay_s=bad_delay,
+                )
 
 
 if __name__ == "__main__":

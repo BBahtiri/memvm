@@ -50,6 +50,9 @@ jobs:
 
           schema = json.loads(Path("contracts/shared-event-v1.schema.json").read_text(encoding="utf-8"))
           jsonschema.Draft202012Validator.check_schema(schema)
+          assert "date-time" in jsonschema.Draft202012Validator.FORMAT_CHECKER.checkers, (
+              "date-time format checker missing; ensure jsonschema[format-nongpl] is installed"
+          )
           validator = jsonschema.Draft202012Validator(
               schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
           )

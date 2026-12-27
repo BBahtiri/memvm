@@ -30,6 +30,7 @@ VALID_ROLES: frozenset[str] = frozenset(
 
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_MAX_JWT_TOKEN_LENGTH = 16_384
 
 
 @dataclass(frozen=True)
@@ -83,7 +84,7 @@ def _parse_json_object(raw: bytes, segment_name: str) -> dict[str, Any]:
     try:
         text = raw.decode("utf-8")
         obj = json.loads(text, parse_constant=_reject_json_constant)
-    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
         raise UnauthorizedError("INVALID_TOKEN", f"Malformed JWT {segment_name}") from exc
     if not isinstance(obj, dict):
         raise UnauthorizedError("INVALID_TOKEN", f"JWT {segment_name} must be a JSON object")
@@ -276,6 +277,8 @@ class HMACJWTVerifier:
         auth_header = _lookup_header(headers, "Authorization")
         if auth_header is None:
             raise UnauthorizedError("MISSING_AUTHORIZATION", "Missing Authorization header")
+        if len(auth_header) > _MAX_JWT_TOKEN_LENGTH + 64:
+            raise UnauthorizedError("INVALID_TOKEN", "JWT token exceeds maximum allowed length")
         parts = auth_header.strip().split()
         if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
             raise UnauthorizedError(
@@ -288,6 +291,8 @@ class HMACJWTVerifier:
         """Verify an HS256 JWT string in constant time and return its Principal."""
         if not isinstance(token, str) or not token or _has_control_chars(token):
             raise UnauthorizedError("INVALID_TOKEN", "Malformed JWT token")
+        if len(token) > _MAX_JWT_TOKEN_LENGTH:
+            raise UnauthorizedError("INVALID_TOKEN", "JWT token exceeds maximum allowed length")
 
         segments = token.split(".")
         if len(segments) != 3 or any(not seg for seg in segments):

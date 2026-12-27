@@ -21,6 +21,7 @@ from memvm.core.models import (
     OracleType,
     PairRecordInput,
     PairSplit,
+    PawlCertificateRecord,
     PawlDecision,
     PawlDiagnostic,
     PawlExperimentCreateRequest,
@@ -1270,6 +1271,143 @@ class TestEvaluationAndPawl(unittest.TestCase):
         self.assertIsNone(err_cert.mean_lift)
         self.assertIsNone(err_cert.lcb)
         self.assertIsNone(err_cert.ucb)
+
+    def test_record_trial_empty_actor_normalization_and_delay_overflow_guard(self) -> None:
+        # 1) Empty / whitespace actor on unauthorized IPW_WITHHOLDING normalizes to "system"
+        unauth_exp = self.watchdog.register_experiment(
+            self.tenant_id,
+            PawlExperimentCreateRequest(
+                experiment_id="exp-empty-actor",
+                subject_kind="SKILL",
+                subject_id="skill-empty-actor",
+                subject_revision_digest=self.digest,
+                mode=TrialMode.IPW_WITHHOLDING,
+                evaluator_version="eval-v1",
+                assignment_policy="bernoulli",
+                q_min=0.10,
+                authorized=False,
+            ),
+            actor="reviewer-1",
+        )
+        for idx, blank_actor in enumerate(("", "   "), start=1):
+            with self.subTest(blank_actor=repr(blank_actor)):
+                with self.assertRaises(ForbiddenError) as ctx:
+                    self.watchdog.record_trial(
+                        self.tenant_id,
+                        unauth_exp.experiment_id,
+                        PawlTrialInput(
+                            trial_id=f"tr-blank-{idx}",
+                            assignment_seq=idx,
+                            withholding_prob=0.2,
+                            withheld=True,
+                            baseline_score=0.5,
+                        ),
+                        actor=blank_actor,
+                    )
+                self.assertEqual(ctx.exception.code, "UNAUTHORIZED_WITHHOLDING")
+                self.assertEqual(ctx.exception.status_code, 403)
+
+        rejections = self.repo.list_security_rejections(self.tenant_id)
+        matching = [
+            r
+            for r in rejections
+            if r.sanitized_context.get("experiment_id") == unauth_exp.experiment_id
+        ]
+        self.assertEqual(len(matching), 2)
+        self.assertTrue(all(r.auth_subject == "system" for r in matching))
+
+        # 2) Direct Python call bypassing Pydantic with overflowing outcome_delay_s -> ValidationError
+        paired_exp = self.watchdog.register_experiment(
+            self.tenant_id,
+            PawlExperimentCreateRequest(
+                experiment_id="exp-delay-guard",
+                subject_kind="SKILL",
+                subject_id="skill-delay",
+                subject_revision_digest=self.digest,
+                mode=TrialMode.PAIRED,
+                evaluator_version="eval-v1",
+                assignment_policy="all",
+            ),
+            actor="reviewer-1",
+        )
+        unvalidated_trial = PawlTrialInput.model_construct(
+            trial_id="tr-huge-delay",
+            assignment_seq=1,
+            eligible=True,
+            withholding_prob=0.0,
+            withheld=False,
+            baseline_score=0.5,
+            reward=0.8,
+            critical_regression=False,
+            outcome_delay_s=1e20,
+        )
+        with self.assertRaises(ValidationError) as vctx:
+            self.watchdog.record_trial(
+                self.tenant_id,
+                paired_exp.experiment_id,
+                unvalidated_trial,
+                actor="reviewer-1",
+            )
+        self.assertEqual(vctx.exception.code, "INVALID_OUTCOME_DELAY")
+
+    def test_watchdog_sidecar_symlink_escape_before_mkdir_and_pristine_backup(self) -> None:
+        cert1 = PawlCertificateRecord(
+            tenant_id=self.tenant_id,
+            certificate_id="pawl-retire-001",
+            experiment_id="exp-sidecar-1",
+            subject_kind="SKILL",
+            subject_id="safe-skill",
+            subject_revision_digest=self.digest,
+            decision=PawlDecision.CERTIFIED_RETIRE,
+            diagnostic_code=None,
+            sample_count=40,
+            resolved_prefix_seq=40,
+            pending_count=0,
+            unresolved_gaps=0,
+            ineligible_count=0,
+            critical_regressions=0,
+            mean_lift=-0.3,
+            lcb=-0.5,
+            ucb=-0.1,
+            alpha=0.05,
+            method=CSMethod.WSR_EB,
+            retirement_recommended=True,
+            issued_at=self.clock.now(),
+        )
+        cert2 = cert1.model_copy(update={"certificate_id": "pawl-retire-002"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            skills_symlink_dir = root / "skills-symlink"
+            skills_symlink_dir.mkdir()
+            (skills_symlink_dir / ".memvm").symlink_to(outside, target_is_directory=True)
+
+            # Symlinked .memvm pointing outside skills_dir MUST fail BEFORE any mkdir
+            with self.assertRaises(ValidationError) as ctx:
+                write_skill_watchdog_artifacts(skills_symlink_dir, cert1, apply_frontmatter=False)
+            self.assertEqual(ctx.exception.code, "INVALID_SKILL_ID")
+            self.assertFalse((outside / "retirements").exists())
+            self.assertFalse((outside / "status.json").exists())
+
+            # Running apply_frontmatter=True twice preserves the original pristine SKILL.md.bak
+            skills_dir = root / "skills-clean"
+            skill_dir = skills_dir / "safe-skill"
+            skill_dir.mkdir(parents=True)
+            skill_md = skill_dir / "SKILL.md"
+            pristine = "# Safe Skill\nOriginal body untouched.\n"
+            skill_md.write_text(pristine, encoding="utf-8")
+
+            write_skill_watchdog_artifacts(skills_dir, cert1, apply_frontmatter=True)
+            write_skill_watchdog_artifacts(skills_dir, cert2, apply_frontmatter=True)
+
+            backup_text = (skill_dir / "SKILL.md.bak").read_text(encoding="utf-8")
+            self.assertEqual(backup_text, pristine)
+            final_text = skill_md.read_text(encoding="utf-8")
+            self.assertIn("memvm_status: retired", final_text)
+            self.assertIn("memvm_certificate_id: pawl-retire-002", final_text)
+            self.assertNotIn("pawl-retire-001", final_text)
 
 
 if __name__ == "__main__":

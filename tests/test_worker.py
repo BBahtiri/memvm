@@ -414,11 +414,13 @@ class TestEvaluationWorker(unittest.TestCase):
         assert job_after.last_error is not None
         self.assertIn("SPLIT_LEAKAGE_DETECTED", job_after.last_error)
 
-        # Cohort was NOT falsely marked COMPLETED
+        # Cohort atomically transitioned SEALED -> FAILED with sanitized error summary
         coh_eval = self.repo.get_cohort("acme", "coh-eval")
         assert coh_eval is not None
-        self.assertEqual(coh_eval["status"], CohortStatus.SEALED.value)
-        self.assertIsNone(coh_eval["summary"])
+        self.assertEqual(coh_eval["status"], CohortStatus.FAILED.value)
+        self.assertIsNotNone(coh_eval["summary"])
+        assert coh_eval["summary"] is not None
+        self.assertEqual(coh_eval["summary"]["error_code"], "SPLIT_LEAKAGE_DETECTED")
 
         # Never retried even after advancing clock
         self.clock.advance(600)
@@ -1423,6 +1425,80 @@ class TestEvaluationWorker(unittest.TestCase):
         assert coh_after is not None
         self.assertEqual(coh_after["status"], CohortStatus.COMPLETED.value)
         self.assertEqual(coh_after["summary"], original_summary)
+
+    def test_eval_cohort_parked_after_max_attempts_marks_cohort_failed_without_secrets(self) -> None:
+        self._publish_source("src-park", threshold_minor=5000)
+        self._compile_rule("r-park", version=1, source_id="src-park")
+        self._create_cohort(
+            "coh-park-worker", rule_id="r-park", candidate_version=1, source_id="src-park", min_pairs=1
+        )
+        job = self.repo.finalize_cohort_atomic("acme", "coh-park-worker", self.clock.now())
+
+        def _transient_boom(_job: Any) -> Any:
+            raise RuntimeError("transient connection error password=top-secret-token")
+
+        self.worker.register_handler(JobType.EVAL_COHORT, _transient_boom)
+
+        for attempt in range(1, 11):
+            self.assertTrue(self.worker.run_once())
+            cur_job = self.repo.get_job("acme", job.job_id)
+            assert cur_job is not None
+            coh = self.repo.get_cohort("acme", "coh-park-worker")
+            assert coh is not None
+            if attempt < 10:
+                self.assertEqual(cur_job.status, JobStatus.PENDING)
+                self.assertEqual(coh["status"], CohortStatus.SEALED.value)
+                self.clock.advance(400)
+            else:
+                self.assertEqual(cur_job.status, JobStatus.PARKED)
+                self.assertEqual(coh["status"], CohortStatus.FAILED.value)
+                self.assertIsNotNone(coh["summary"])
+                assert coh["summary"] is not None
+                self.assertEqual(coh["summary"]["error_code"], "EVAL_COHORT_PARKED")
+                self.assertNotIn("top-secret-token", str(coh["summary"]))
+
+    def test_run_forever_survives_transient_lease_error_and_processes_next_job(self) -> None:
+        self._publish_source("src-survive", threshold_minor=5000)
+        job = self.repo.enqueue_job(
+            "acme",
+            JobType.DRIFT_PROBE.value,
+            {"source_id": "src-survive"},
+            self.clock.now(),
+        )
+
+        orig_lease = self.repo.lease_next_job_privileged
+        calls = {"count": 0}
+        done_event = threading.Event()
+        stop_event = threading.Event()
+
+        def _flaky_lease(*args: Any, **kwargs: Any) -> Any:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("transient DB pool disconnect")
+            result = orig_lease(*args, **kwargs)
+            if calls["count"] >= 3:
+                done_event.set()
+            return result
+
+        self.repo.lease_next_job_privileged = _flaky_lease  # type: ignore[method-assign]
+        try:
+            thread = threading.Thread(
+                target=self.worker.run_forever,
+                kwargs={"poll_interval_s": 0.01, "stop_event": stop_event},
+                daemon=True,
+            )
+            thread.start()
+            self.assertTrue(done_event.wait(timeout=5.0), "Worker did not recover from transient error")
+            stop_event.set()
+            thread.join(timeout=5.0)
+            self.assertFalse(thread.is_alive())
+        finally:
+            self.repo.lease_next_job_privileged = orig_lease  # type: ignore[method-assign]
+
+        finished = self.repo.get_job("acme", job.job_id)
+        assert finished is not None
+        self.assertEqual(finished.status, JobStatus.COMPLETED)
+        self.assertGreaterEqual(calls["count"], 2)
 
 
 if __name__ == "__main__":

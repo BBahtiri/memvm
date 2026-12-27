@@ -61,6 +61,8 @@ from memvm.storage.protocol import (
     PublishSourceResult,
     ScopedRoutingCandidate,
     bound_identifier,
+    build_failed_cohort_summary,
+    extract_cohort_id_from_payload,
     load_migration_sql,
 )
 
@@ -229,6 +231,8 @@ class PostgresRepository:
         return psycopg.connect(self._dsn, autocommit=False, row_factory=dict_row)
 
     def _acquire_connection(self) -> tuple[Any, bool]:
+        if self._closed:
+            raise RuntimeError("PostgresRepository is closed")
         if self._connection_factory is not None:
             return self._connection_factory(), False
         while True:
@@ -236,8 +240,10 @@ class PostgresRepository:
                 conn = self._pool.get_nowait()
             except queue.Empty:
                 return self._open_dsn_connection(), True
-            if not getattr(conn, "closed", False):
-                return conn, True
+            if getattr(conn, "closed", False) or getattr(conn, "broken", False):
+                self._safe_close(conn)
+                continue
+            return conn, True
 
     @staticmethod
     def _safe_close(conn: Any) -> None:
@@ -258,7 +264,12 @@ class PostgresRepository:
     def _release_connection(self, conn: Any, owned: bool, *, broken: bool = False) -> None:
         if not owned:
             return
-        if broken or self._closed or getattr(conn, "closed", False):
+        if (
+            broken
+            or self._closed
+            or getattr(conn, "closed", False)
+            or getattr(conn, "broken", False)
+        ):
             self._safe_close(conn)
             return
         try:
@@ -770,7 +781,7 @@ class PostgresRepository:
                   FROM UNNEST(%s::text[], %s::bigint[]) AS u(rule_id, version)
               )
               AND state IN ('SHADOW', 'ACTIVE')
-            ORDER BY rule_id ASC, version ASC
+            ORDER BY rule_id COLLATE "C" ASC, version ASC
             FOR UPDATE
             """,
             (tenant_id, rule_ids, versions),
@@ -2317,16 +2328,39 @@ class PostgresRepository:
                 """,
                 (now_utc, tenant_id, cohort_id),
             )
-            cur.execute(
-                """
-                INSERT INTO worker_jobs (
-                    job_id, tenant_id, job_type, payload_json, status,
-                    attempts, max_attempts, lease_token, lease_expires_at,
-                    available_at, last_error, result_json, created_at, updated_at
-                ) VALUES (%s, %s, 'EVAL_COHORT', %s, 'PENDING', 0, 10, NULL, NULL, %s, NULL, NULL, %s, %s)
-                """,
-                (job_id, tenant_id, canonical_json(payload), now_utc, now_utc, now_utc),
-            )
+            if self.use_db_clock_for_leases:
+                cur.execute(
+                    """
+                    INSERT INTO worker_jobs (
+                        job_id, tenant_id, job_type, payload_json, status,
+                        attempts, max_attempts, lease_token, lease_expires_at,
+                        available_at, last_error, result_json, created_at, updated_at
+                    ) VALUES (
+                        %s, %s, 'EVAL_COHORT', %s, 'PENDING', 0, 10, NULL, NULL,
+                        clock_timestamp(), NULL, NULL, clock_timestamp(), clock_timestamp()
+                    )
+                    RETURNING available_at, created_at, updated_at
+                    """,
+                    (job_id, tenant_id, canonical_json(payload)),
+                )
+                ret = cur.fetchone()
+                available_at = normalize_utc(ret["available_at"]) if ret is not None else now_utc
+                created_at = normalize_utc(ret["created_at"]) if ret is not None else now_utc
+                updated_at = normalize_utc(ret["updated_at"]) if ret is not None else now_utc
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO worker_jobs (
+                        job_id, tenant_id, job_type, payload_json, status,
+                        attempts, max_attempts, lease_token, lease_expires_at,
+                        available_at, last_error, result_json, created_at, updated_at
+                    ) VALUES (%s, %s, 'EVAL_COHORT', %s, 'PENDING', 0, 10, NULL, NULL, %s, NULL, NULL, %s, %s)
+                    """,
+                    (job_id, tenant_id, canonical_json(payload), now_utc, now_utc, now_utc),
+                )
+                available_at = now_utc
+                created_at = now_utc
+                updated_at = now_utc
             return WorkerJobRecord(
                 job_id=job_id,
                 tenant_id=tenant_id,
@@ -2337,11 +2371,11 @@ class PostgresRepository:
                 max_attempts=10,
                 lease_token=None,
                 lease_expires_at=None,
-                available_at=now_utc,
+                available_at=available_at,
                 last_error=None,
                 result=None,
-                created_at=now_utc,
-                updated_at=now_utc,
+                created_at=created_at,
+                updated_at=updated_at,
             )
 
     def list_pairs(self, tenant_id: str, cohort_id: str) -> list[dict[str, Any]]:
@@ -2760,25 +2794,54 @@ class PostgresRepository:
 
         with self._write_tx() as (_, cur):
             try:
-                cur.execute(
-                    """
-                    INSERT INTO worker_jobs (
-                        job_id, tenant_id, job_type, payload_json, status,
-                        attempts, max_attempts, lease_token, lease_expires_at,
-                        available_at, last_error, result_json, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, 'PENDING', 0, %s, NULL, NULL, %s, NULL, NULL, %s, %s)
-                    """,
-                    (
-                        job_id,
-                        tenant_id,
-                        validated_type.value,
-                        payload_json,
-                        max_attempts,
-                        now_utc,
-                        now_utc,
-                        now_utc,
-                    ),
-                )
+                if self.use_db_clock_for_leases:
+                    cur.execute(
+                        """
+                        INSERT INTO worker_jobs (
+                            job_id, tenant_id, job_type, payload_json, status,
+                            attempts, max_attempts, lease_token, lease_expires_at,
+                            available_at, last_error, result_json, created_at, updated_at
+                        ) VALUES (
+                            %s, %s, %s, %s, 'PENDING', 0, %s, NULL, NULL,
+                            clock_timestamp(), NULL, NULL, clock_timestamp(), clock_timestamp()
+                        )
+                        RETURNING available_at, created_at, updated_at
+                        """,
+                        (
+                            job_id,
+                            tenant_id,
+                            validated_type.value,
+                            payload_json,
+                            max_attempts,
+                        ),
+                    )
+                    ret = cur.fetchone()
+                    available_at = normalize_utc(ret["available_at"]) if ret is not None else now_utc
+                    created_at = normalize_utc(ret["created_at"]) if ret is not None else now_utc
+                    updated_at = normalize_utc(ret["updated_at"]) if ret is not None else now_utc
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO worker_jobs (
+                            job_id, tenant_id, job_type, payload_json, status,
+                            attempts, max_attempts, lease_token, lease_expires_at,
+                            available_at, last_error, result_json, created_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, 'PENDING', 0, %s, NULL, NULL, %s, NULL, NULL, %s, %s)
+                        """,
+                        (
+                            job_id,
+                            tenant_id,
+                            validated_type.value,
+                            payload_json,
+                            max_attempts,
+                            now_utc,
+                            now_utc,
+                            now_utc,
+                        ),
+                    )
+                    available_at = now_utc
+                    created_at = now_utc
+                    updated_at = now_utc
             except Exception as exc:
                 if not _is_pg_db_error(exc):
                     raise
@@ -2799,11 +2862,11 @@ class PostgresRepository:
             max_attempts=max_attempts,
             lease_token=None,
             lease_expires_at=None,
-            available_at=now_utc,
+            available_at=available_at,
             last_error=None,
             result=None,
-            created_at=now_utc,
-            updated_at=now_utc,
+            created_at=created_at,
+            updated_at=updated_at,
         )
 
     def get_job(self, tenant_id: str, job_id: str) -> WorkerJobRecord | None:
@@ -2842,17 +2905,7 @@ class PostgresRepository:
                         updated_at = clock_timestamp()
                     FROM expired_exhausted e
                     WHERE w.job_id = e.job_id
-                    """
-                )
-                cur.execute(
-                    """
-                    SELECT job_id
-                    FROM worker_jobs
-                    WHERE (status = 'PENDING' AND available_at <= clock_timestamp() AND attempts < max_attempts)
-                       OR (status = 'LEASED' AND lease_expires_at <= clock_timestamp() AND attempts < max_attempts)
-                    ORDER BY available_at ASC, created_at ASC, job_id ASC
-                    LIMIT 1
-                    FOR UPDATE SKIP LOCKED
+                    RETURNING w.tenant_id, w.job_type, w.payload_json, w.last_error
                     """
                 )
             else:
@@ -2874,9 +2927,45 @@ class PostgresRepository:
                         updated_at = %s
                     FROM expired_exhausted e
                     WHERE w.job_id = e.job_id
+                    RETURNING w.tenant_id, w.job_type, w.payload_json, w.last_error
                     """,
                     (now_utc, now_utc),
                 )
+            parked_rows = cur.fetchall()
+            for parked in parked_rows:
+                if parked.get("job_type") == JobType.EVAL_COHORT.value:
+                    cohort_id = extract_cohort_id_from_payload(parked.get("payload_json"))
+                    if cohort_id is not None:
+                        failed_summary = build_failed_cohort_summary(
+                            str(parked.get("last_error") or ""), "PARKED"
+                        )
+                        cur.execute(
+                            """
+                            UPDATE eval_cohorts
+                            SET status = 'FAILED', summary_json = %s, updated_at = %s
+                            WHERE tenant_id = %s AND cohort_id = %s AND status = 'SEALED'
+                            """,
+                            (
+                                canonical_json(failed_summary),
+                                now_utc,
+                                parked["tenant_id"],
+                                cohort_id,
+                            ),
+                        )
+
+            if self.use_db_clock_for_leases:
+                cur.execute(
+                    """
+                    SELECT job_id
+                    FROM worker_jobs
+                    WHERE (status = 'PENDING' AND available_at <= clock_timestamp() AND attempts < max_attempts)
+                       OR (status = 'LEASED' AND lease_expires_at <= clock_timestamp() AND attempts < max_attempts)
+                    ORDER BY available_at ASC, created_at ASC, job_id ASC
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                    """
+                )
+            else:
                 cur.execute(
                     """
                     SELECT job_id
@@ -2922,6 +3011,84 @@ class PostgresRepository:
                     RETURNING *
                     """,
                     (lease_token, expires_utc, now_utc, candidate["job_id"]),
+                )
+            updated = cur.fetchone()
+            assert updated is not None
+            return self._row_to_worker_job(updated)
+
+    def lease_job_for_tenant(
+        self,
+        tenant_id: str,
+        job_id: str,
+        now: datetime,
+        lease_seconds: int = 30,
+    ) -> WorkerJobRecord | None:
+        now_utc = normalize_utc(now)
+        expires_utc = now_utc + timedelta(seconds=lease_seconds)
+
+        with self._write_tx() as (_, cur):
+            if self.use_db_clock_for_leases:
+                cur.execute(
+                    """
+                    SELECT job_id
+                    FROM worker_jobs
+                    WHERE tenant_id = %s
+                      AND job_id = %s
+                      AND (
+                          (status = 'PENDING' AND available_at <= clock_timestamp() AND attempts < max_attempts)
+                          OR (status = 'LEASED' AND lease_expires_at <= clock_timestamp() AND attempts < max_attempts)
+                      )
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (tenant_id, job_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT job_id
+                    FROM worker_jobs
+                    WHERE tenant_id = %s
+                      AND job_id = %s
+                      AND (
+                          (status = 'PENDING' AND available_at <= %s AND attempts < max_attempts)
+                          OR (status = 'LEASED' AND lease_expires_at <= %s AND attempts < max_attempts)
+                      )
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (tenant_id, job_id, now_utc, now_utc),
+                )
+            candidate = cur.fetchone()
+            if candidate is None:
+                return None
+
+            lease_token = secrets.token_hex(16)
+            if self.use_db_clock_for_leases:
+                cur.execute(
+                    """
+                    UPDATE worker_jobs
+                    SET status = 'LEASED',
+                        attempts = attempts + 1,
+                        lease_token = %s,
+                        lease_expires_at = clock_timestamp() + make_interval(secs => %s),
+                        updated_at = clock_timestamp()
+                    WHERE tenant_id = %s AND job_id = %s
+                    RETURNING *
+                    """,
+                    (lease_token, float(lease_seconds), tenant_id, job_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE worker_jobs
+                    SET status = 'LEASED',
+                        attempts = attempts + 1,
+                        lease_token = %s,
+                        lease_expires_at = %s,
+                        updated_at = %s
+                    WHERE tenant_id = %s AND job_id = %s
+                    RETURNING *
+                    """,
+                    (lease_token, expires_utc, now_utc, tenant_id, job_id),
                 )
             updated = cur.fetchone()
             assert updated is not None
@@ -3161,7 +3328,7 @@ class PostgresRepository:
                 if self.use_db_clock_for_leases:
                     cur.execute(
                         """
-                        SELECT attempts, max_attempts
+                        SELECT job_type, payload_json, attempts, max_attempts
                         FROM worker_jobs
                         WHERE tenant_id = %s
                           AND job_id = %s
@@ -3175,7 +3342,7 @@ class PostgresRepository:
                 else:
                     cur.execute(
                         """
-                        SELECT attempts, max_attempts
+                        SELECT job_type, payload_json, attempts, max_attempts
                         FROM worker_jobs
                         WHERE tenant_id = %s
                           AND job_id = %s
@@ -3255,6 +3422,22 @@ class PostgresRepository:
                     )
                 if cur.rowcount == 0:
                     raise _RollbackAndReturn(None)
+
+                if (
+                    new_status in ("REJECTED", "PARKED")
+                    and row.get("job_type") == JobType.EVAL_COHORT.value
+                ):
+                    cohort_id = extract_cohort_id_from_payload(row.get("payload_json"))
+                    if cohort_id is not None:
+                        failed_summary = build_failed_cohort_summary(error, new_status)
+                        cur.execute(
+                            """
+                            UPDATE eval_cohorts
+                            SET status = 'FAILED', summary_json = %s, updated_at = %s
+                            WHERE tenant_id = %s AND cohort_id = %s AND status = 'SEALED'
+                            """,
+                            (canonical_json(failed_summary), now_utc, tenant_id, cohort_id),
+                        )
                 return new_status
         except _RollbackAndReturn as sentinel:
             return sentinel.value

@@ -26,10 +26,12 @@ INT64_MIN = -(2**63)
 INT64_MAX = 2**63 - 1
 INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
+MAX_OUTCOME_DELAY_SECONDS = 315_360_000.0
 
 AmountMinor = Annotated[int, Field(strict=True, ge=INT64_MIN, le=INT64_MAX)]
 ThresholdMinor = Annotated[int, Field(strict=True, ge=0, le=INT64_MAX)]
 StrictPositiveInt = Annotated[int, Field(strict=True, ge=1, le=INT64_MAX)]
+StrictPositiveInt32 = Annotated[int, Field(strict=True, ge=1, le=INT32_MAX)]
 StrictNonNegInt64 = Annotated[int, Field(strict=True, ge=0, le=INT64_MAX)]
 StrictNonNegInt32 = Annotated[int, Field(strict=True, ge=0, le=INT32_MAX)]
 StrictInt32 = Annotated[int, Field(strict=True, ge=INT32_MIN, le=INT32_MAX)]
@@ -37,6 +39,10 @@ StrictBool = Annotated[bool, Field(strict=True)]
 StrictFiniteFloat = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 StrictUnitFloat = Annotated[float, Field(strict=True, ge=0.0, le=1.0, allow_inf_nan=False)]
 StrictNonNegFloat = Annotated[float, Field(strict=True, ge=0.0, allow_inf_nan=False)]
+StrictDelaySeconds = Annotated[
+    float,
+    Field(strict=True, ge=0.0, le=MAX_OUTCOME_DELAY_SECONDS, allow_inf_nan=False),
+]
 StrictQMinFloat = Annotated[float, Field(strict=True, gt=0.0, le=0.5, allow_inf_nan=False)]
 StrictAlphaFloat = Annotated[float, Field(strict=True, gt=0.0, lt=1.0, allow_inf_nan=False)]
 StrictScaleBoundFloat = Annotated[float, Field(strict=True, ge=1.0, allow_inf_nan=False)]
@@ -71,11 +77,13 @@ _URL_SCHEME_RE = re.compile(
 )
 _SHELL_META_RE = re.compile(r"(?:`|\$\(|\$\{|;|&&|\|\||\||[<>]|#!)")
 _CODE_EXPR_RE = re.compile(
-    r"(?i)(?:\b(?:eval|exec|__import__|os\.system|popen|compile|subprocess(?:\.[a-z_][a-z0-9_]*)?)\s*\("
-    r"|\bimport\s+[a-z_][a-z0-9_.]*"
+    r"(?:\b(?:eval|exec|__import__|os\.system|popen|compile|subprocess(?:\.[a-zA-Z_][a-zA-Z0-9_]*)?)\s*\("
+    r"|\A\s*import\s+[a-z_][a-z0-9_.]*"
+    r"|\bimport\s+(?:os|sys|subprocess|shutil|socket|ctypes|importlib|builtins|pickle|marshal|pty|urllib|http|requests|io|re|json|pathlib)\b"
     r"|\bfrom\s+[a-z_][a-z0-9_.]*\s+import\b"
-    r"|\blambda(?:\s+[a-z_0-9,*=\s]*)?:"
-    r"|\b(?:bash|sh|zsh|curl|wget|powershell|cmd\.exe)\s+)"
+    r"|\blambda(?:\s+[a-zA-Z_0-9,*=\s]*)?:"
+    r"|\b(?:bash|sh|zsh|curl|wget)\s+"
+    r"|(?i:\b(?:powershell|cmd\.exe)\s+))"
 )
 _FS_PATH_RE = re.compile(
     r"(?:\\|\.\.[/\\]|[/\\]\.\.|(?:^|\s)(?:/[a-zA-Z0-9._-]+|~/|\./)"
@@ -662,9 +670,9 @@ class CohortCreateRequest(StrictModel):
     source_id: str = Field(min_length=1, max_length=128)
     source_revision: StrictPositiveInt
     target_population: str = Field(min_length=1, max_length=256)
-    sample_count: StrictPositiveInt = 100
+    sample_count: StrictPositiveInt32 = 100
     decision_threshold: StrictLiftThresholdFloat = 0.05
-    min_pairs: StrictPositiveInt = 20
+    min_pairs: StrictPositiveInt32 = 20
 
 
 class PairRecordInput(StrictModel):
@@ -703,7 +711,7 @@ class PawlExperimentCreateRequest(StrictModel):
     assignment_policy: str = Field(min_length=1, max_length=128)
     q_min: StrictQMinFloat = 0.10
     alpha: StrictAlphaFloat = 0.05
-    min_samples: StrictPositiveInt = 20
+    min_samples: StrictPositiveInt32 = 20
     authorized: StrictBool = False
 
     @field_validator("subject_revision_digest")
@@ -733,7 +741,7 @@ class PawlTrialInput(StrictModel):
     baseline_score: StrictUnitFloat
     reward: StrictUnitFloat | None = None
     critical_regression: StrictBool = False
-    outcome_delay_s: StrictNonNegFloat = 0.0
+    outcome_delay_s: StrictDelaySeconds = 0.0
 
 
 class PawlCertificateRecord(StrictModel):
@@ -747,12 +755,12 @@ class PawlCertificateRecord(StrictModel):
     subject_revision_digest: str
     decision: PawlDecision
     diagnostic_code: PawlDiagnostic | None = None
-    sample_count: StrictNonNegInt64
+    sample_count: StrictNonNegInt32
     resolved_prefix_seq: StrictNonNegInt64
-    pending_count: StrictNonNegInt64
-    unresolved_gaps: StrictNonNegInt64
-    ineligible_count: StrictNonNegInt64
-    critical_regressions: StrictNonNegInt64
+    pending_count: StrictNonNegInt32
+    unresolved_gaps: StrictNonNegInt32
+    ineligible_count: StrictNonNegInt32
+    critical_regressions: StrictNonNegInt32
     mean_lift: StrictFiniteFloat | None = None
     lcb: StrictFiniteFloat | None = None
     ucb: StrictFiniteFloat | None = None
@@ -839,7 +847,7 @@ class WorkerJobRecord(StrictModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     status: JobStatus
     attempts: StrictNonNegInt32 = 0
-    max_attempts: StrictPositiveInt = 10
+    max_attempts: StrictPositiveInt32 = 10
     lease_token: str | None = None
     lease_expires_at: UTCDateTime | None = None
     available_at: UTCDateTime
@@ -851,8 +859,11 @@ class WorkerJobRecord(StrictModel):
 
 __all__ = [
     "CURRENCY_RE",
+    "INT32_MAX",
+    "INT32_MIN",
     "INT64_MAX",
     "INT64_MIN",
+    "MAX_OUTCOME_DELAY_SECONDS",
     "PRECONDITION_FIELD_RE",
     "SCOPE_PATH_RE",
     "SHA256_DIGEST_RE",
@@ -895,8 +906,13 @@ __all__ = [
     "SourcePublishRequest",
     "SourceRevisionRecord",
     "StrictBool",
+    "StrictDelaySeconds",
+    "StrictInt32",
     "StrictModel",
+    "StrictNonNegInt32",
+    "StrictNonNegInt64",
     "StrictPositiveInt",
+    "StrictPositiveInt32",
     "ThresholdMinor",
     "TransitionRecord",
     "TransitionRequest",

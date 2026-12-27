@@ -141,42 +141,60 @@ class _V1AuthMiddleware:
         headers = Headers(scope=scope)
         try:
             principal = self.auth_verifier.authenticate(headers)
+
+            # Enforce optional X-Tenant-Id header binding against authenticated principal.tenant_id
+            tenant_headers = headers.getlist("x-tenant-id")
+            if tenant_headers:
+                mismatch = (
+                    len(tenant_headers) != 1
+                    or _has_control_chars(tenant_headers[0])
+                    or tenant_headers[0].strip() != principal.tenant_id
+                )
+                if mismatch:
+                    self.repo.record_security_rejection(
+                        SecurityRejectionRecord(
+                            rejection_id=bound_identifier(f"rej-{uuid.uuid4().hex}", 128),
+                            auth_tenant_id=bound_identifier(principal.tenant_id, 128),
+                            auth_subject=bound_identifier(principal.subject, 128),
+                            reason_code="TENANT_MISMATCH",
+                            endpoint=bound_identifier(path, 256),
+                            occurred_at=self.clock.now(),
+                            sanitized_context={"header": "X-Tenant-Id", "mismatch": True},
+                        )
+                    )
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "code": "TENANT_MISMATCH",
+                                "message": "Tenant header does not match authenticated identity",
+                            }
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
         except MemVMError as exc:
             resp = JSONResponse(status_code=exc.status_code, content=exc.to_envelope())
             await resp(scope, receive, send)
             return
-
-        # Enforce optional X-Tenant-Id header binding against authenticated principal.tenant_id
-        tenant_headers = headers.getlist("x-tenant-id")
-        if tenant_headers:
-            mismatch = (
-                len(tenant_headers) != 1
-                or _has_control_chars(tenant_headers[0])
-                or tenant_headers[0].strip() != principal.tenant_id
+        except Exception as exc:  # noqa: BLE001 - guarantee uniform JSON error envelope
+            emit_structured_log(
+                "api.auth_middleware_error",
+                method=str(scope.get("method", "")),
+                path=bound_identifier(path, 256),
+                error_type=type(exc).__name__,
             )
-            if mismatch:
-                self.repo.record_security_rejection(
-                    SecurityRejectionRecord(
-                        rejection_id=bound_identifier(f"rej-{uuid.uuid4().hex}", 128),
-                        auth_tenant_id=bound_identifier(principal.tenant_id, 128),
-                        auth_subject=bound_identifier(principal.subject, 128),
-                        reason_code="TENANT_MISMATCH",
-                        endpoint=bound_identifier(path, 256),
-                        occurred_at=self.clock.now(),
-                        sanitized_context={"header": "X-Tenant-Id", "mismatch": True},
-                    )
-                )
-                resp = JSONResponse(
-                    status_code=403,
-                    content={
-                        "error": {
-                            "code": "TENANT_MISMATCH",
-                            "message": "Tenant header does not match authenticated identity",
-                        }
-                    },
-                )
-                await resp(scope, receive, send)
-                return
+            resp = JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "code": "INTERNAL_ERROR",
+                        "message": "Internal server error",
+                    }
+                },
+            )
+            await resp(scope, receive, send)
+            return
 
         scope.setdefault("state", {})["principal"] = principal
         await self.app(scope, receive, send)

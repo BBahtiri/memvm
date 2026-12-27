@@ -7,7 +7,7 @@ import math
 import os
 import re
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,7 @@ from memvm.core.errors import (
     ValidationError,
 )
 from memvm.core.models import (
+    MAX_OUTCOME_DELAY_SECONDS,
     CSMethod,
     PawlCertificateRecord,
     PawlDecision,
@@ -44,6 +45,28 @@ from memvm.storage.protocol import (
 
 _SAFE_SKILL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
 _NORM_TOLERANCE = 1e-12
+
+
+def _compute_matured_at(now: datetime, outcome_delay_s: float) -> datetime:
+    """Compute outcome maturation timestamp while guarding against range/timedelta OverflowError."""
+    if (
+        type(outcome_delay_s) is bool
+        or not isinstance(outcome_delay_s, (int, float))
+        or not math.isfinite(outcome_delay_s)
+        or outcome_delay_s < 0.0
+        or outcome_delay_s > MAX_OUTCOME_DELAY_SECONDS
+    ):
+        raise ValidationError(
+            "INVALID_OUTCOME_DELAY",
+            f"outcome_delay_s must be between 0 and {MAX_OUTCOME_DELAY_SECONDS:g} seconds",
+        )
+    try:
+        return now + timedelta(seconds=float(outcome_delay_s))
+    except OverflowError as exc:
+        raise ValidationError(
+            "INVALID_OUTCOME_DELAY",
+            "outcome_delay_s overflows representable UTC timestamp range",
+        ) from exc
 
 
 def _prob_within_q_bounds(withholding_prob: float, q_min: float) -> bool:
@@ -189,6 +212,7 @@ class PawlWatchdog:
             )
 
         now = self.clock.now()
+        safe_actor = actor.strip() if isinstance(actor, str) and actor.strip() else "system"
 
         if exp.mode == TrialMode.IPW_WITHHOLDING:
             if not exp.authorized:
@@ -196,7 +220,7 @@ class PawlWatchdog:
                     SecurityRejectionRecord(
                         rejection_id=f"rej-{uuid.uuid4().hex}",
                         auth_tenant_id=tenant_id,
-                        auth_subject=bound_identifier(actor, 128),
+                        auth_subject=bound_identifier(safe_actor, 128),
                         reason_code="UNAUTHORIZED_WITHHOLDING",
                         endpoint=bound_identifier(
                             f"/v1/pawl/experiments/{experiment_id}/trials", 256
@@ -256,7 +280,7 @@ class PawlWatchdog:
                     ),
                 )
             self._verify_frozen_assignment(existing, trial)
-            matured_at = now + timedelta(seconds=trial.outcome_delay_s)
+            matured_at = _compute_matured_at(now, trial.outcome_delay_s)
             return self.repo.record_pawl_outcome(
                 tenant_id=tenant_id,
                 experiment_id=experiment_id,
@@ -296,7 +320,7 @@ class PawlWatchdog:
                 },
             )
 
-        matured_at = now + timedelta(seconds=trial.outcome_delay_s)
+        matured_at = _compute_matured_at(now, trial.outcome_delay_s)
         existing = self._find_existing_trial(tenant_id, experiment_id, trial.assignment_seq)
         if existing is not None:
             self._verify_frozen_assignment(existing, trial)
@@ -610,14 +634,18 @@ def _serialize_certificate(cert: PawlCertificateRecord) -> dict[str, Any]:
     }
 
 
+def _atomic_write_text(target: Path, content: str) -> None:
+    tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, target)
+
+
 def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-    tmp_path.write_text(
+    _atomic_write_text(
+        target,
         json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
     )
-    os.replace(tmp_path, target)
 
 
 def _inject_retirement_frontmatter(text: str, certificate_id: str) -> str:
@@ -662,11 +690,13 @@ def write_skill_watchdog_artifacts(
       and returns its path (otherwise returns the ``status.json`` path).
     - Leaves ``<skills_dir>/<skill_id>/SKILL.md`` strictly untouched unless
       ``apply_frontmatter=True`` AND ``cert.decision == PawlDecision.CERTIFIED_RETIRE``,
-      in which case a ``SKILL.md.bak`` backup is saved before injecting YAML frontmatter.
+      in which case an original ``SKILL.md.bak`` backup is preserved (created atomically only
+      if absent) before atomically updating ``SKILL.md`` with YAML frontmatter.
     """
     safe_skill_id = _validate_safe_skill_id(cert.subject_id)
     base_dir = Path(skills_dir)
     memvm_dir = base_dir / ".memvm"
+    _ensure_within_dir(base_dir, memvm_dir)
     memvm_dir.mkdir(parents=True, exist_ok=True)
     _ensure_within_dir(base_dir, memvm_dir)
 
@@ -688,7 +718,9 @@ def write_skill_watchdog_artifacts(
         return status_path
 
     retirements_dir = memvm_dir / "retirements"
+    _ensure_within_dir(base_dir, retirements_dir)
     retirements_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_within_dir(base_dir, retirements_dir)
     retirement_path = retirements_dir / f"{safe_skill_id}.retirement.json"
     _ensure_within_dir(base_dir, retirement_path)
     _atomic_write_json(retirement_path, cert_payload)
@@ -700,9 +732,10 @@ def write_skill_watchdog_artifacts(
             original_text = skill_md.read_text(encoding="utf-8")
             backup_path = skill_md.with_name("SKILL.md.bak")
             _ensure_within_dir(base_dir, backup_path)
-            backup_path.write_text(original_text, encoding="utf-8")
+            if not backup_path.exists():
+                _atomic_write_text(backup_path, original_text)
             updated_text = _inject_retirement_frontmatter(original_text, cert.certificate_id)
-            skill_md.write_text(updated_text, encoding="utf-8")
+            _atomic_write_text(skill_md, updated_text)
 
     return retirement_path
 

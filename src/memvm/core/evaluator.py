@@ -227,6 +227,12 @@ class RuleEvaluator:
 
     def evaluate(self, tenant_id: str, req: EvaluationRequest) -> EvaluationResponse:
         """Evaluate an advisory rule request strictly read-only in a single database snapshot."""
+        return self.evaluate_with_metadata(tenant_id, req)[0]
+
+    def evaluate_with_metadata(
+        self, tenant_id: str, req: EvaluationRequest
+    ) -> tuple[EvaluationResponse, datetime | None]:
+        """Evaluate strictly read-only in a single DB snapshot, returning (response, source_created_at)."""
         # Step 1: Validate contiguous scope hierarchy, tenant binding & tool binding before DB reads
         validate_scope_binding(req.scope_path, req.tool, tenant_id)
 
@@ -239,29 +245,38 @@ class RuleEvaluator:
         if req.rule_id is not None:
             snap = self.repo.get_active_rule_snapshot(tenant_id, req.rule_id)
             if snap is None or snap.rule.tool != req.tool or snap.rule.currency != req.currency:
-                return EvaluationResponse(
-                    decision=EvaluationDecision.NO_ADVICE,
-                    reason=EvaluationReason.NO_ACTIVE,
-                    scope_path=req.scope_path,
-                    drift_probe_triggered=entropy_triggered,
-                    evaluated_at=now,
+                return (
+                    EvaluationResponse(
+                        decision=EvaluationDecision.NO_ADVICE,
+                        reason=EvaluationReason.NO_ACTIVE,
+                        scope_path=req.scope_path,
+                        drift_probe_triggered=entropy_triggered,
+                        evaluated_at=now,
+                    ),
+                    None,
                 )
 
             if not is_scope_prefix(snap.rule.scope_path, req.scope_path):
-                return self._response_for_snapshot(
-                    snap,
-                    decision=EvaluationDecision.NO_ADVICE,
-                    reason=EvaluationReason.SCOPE_MISMATCH,
-                    drift_probe_triggered=entropy_triggered,
-                    evaluated_at=now,
+                return (
+                    self._response_for_snapshot(
+                        snap,
+                        decision=EvaluationDecision.NO_ADVICE,
+                        reason=EvaluationReason.SCOPE_MISMATCH,
+                        drift_probe_triggered=entropy_triggered,
+                        evaluated_at=now,
+                    ),
+                    snap.source_revision.created_at,
                 )
 
-            return self._evaluate_resolved_snapshot(
-                snap,
-                req,
-                now=now,
-                entropy_triggered=entropy_triggered,
-                check_preconds=True,
+            return (
+                self._evaluate_resolved_snapshot(
+                    snap,
+                    req,
+                    now=now,
+                    entropy_triggered=entropy_triggered,
+                    check_preconds=True,
+                ),
+                snap.source_revision.created_at,
             )
 
         # Step 3: Scoped mode (rule_id omitted)
@@ -276,12 +291,15 @@ class RuleEvaluator:
             and is_scope_prefix(cand.rule.scope_path, req.scope_path)
         ]
         if not matching:
-            return EvaluationResponse(
-                decision=EvaluationDecision.NO_ADVICE,
-                reason=EvaluationReason.NO_ACTIVE,
-                scope_path=req.scope_path,
-                drift_probe_triggered=entropy_triggered,
-                evaluated_at=now,
+            return (
+                EvaluationResponse(
+                    decision=EvaluationDecision.NO_ADVICE,
+                    reason=EvaluationReason.NO_ACTIVE,
+                    scope_path=req.scope_path,
+                    drift_probe_triggered=entropy_triggered,
+                    evaluated_at=now,
+                ),
+                None,
             )
 
         max_spec = max(scope_specificity(cand.rule.scope_path) for cand in matching)
@@ -300,19 +318,25 @@ class RuleEvaluator:
         # Post-quarantine shadow retention: never fall back to a coarser parent
         if not active_at_max:
             if len(quarantined_at_max) == 1:
-                return self._response_for_snapshot(
-                    quarantined_at_max[0],
+                return (
+                    self._response_for_snapshot(
+                        quarantined_at_max[0],
+                        decision=EvaluationDecision.NO_ADVICE,
+                        reason=EvaluationReason.STALE,
+                        drift_probe_triggered=True,
+                        evaluated_at=now,
+                    ),
+                    quarantined_at_max[0].source_revision.created_at,
+                )
+            return (
+                EvaluationResponse(
                     decision=EvaluationDecision.NO_ADVICE,
                     reason=EvaluationReason.STALE,
+                    scope_path=max_scope_path,
                     drift_probe_triggered=True,
                     evaluated_at=now,
-                )
-            return EvaluationResponse(
-                decision=EvaluationDecision.NO_ADVICE,
-                reason=EvaluationReason.STALE,
-                scope_path=max_scope_path,
-                drift_probe_triggered=True,
-                evaluated_at=now,
+                ),
+                None,
             )
 
         applicable = [
@@ -322,36 +346,48 @@ class RuleEvaluator:
         ]
         if len(applicable) == 0:
             if len(active_at_max) == 1:
-                return self._response_for_snapshot(
-                    active_at_max[0],
+                return (
+                    self._response_for_snapshot(
+                        active_at_max[0],
+                        decision=EvaluationDecision.NO_ADVICE,
+                        reason=EvaluationReason.PRECONDITION_UNMET,
+                        drift_probe_triggered=entropy_triggered,
+                        evaluated_at=now,
+                    ),
+                    active_at_max[0].source_revision.created_at,
+                )
+            return (
+                EvaluationResponse(
                     decision=EvaluationDecision.NO_ADVICE,
                     reason=EvaluationReason.PRECONDITION_UNMET,
+                    scope_path=max_scope_path,
                     drift_probe_triggered=entropy_triggered,
                     evaluated_at=now,
-                )
-            return EvaluationResponse(
-                decision=EvaluationDecision.NO_ADVICE,
-                reason=EvaluationReason.PRECONDITION_UNMET,
-                scope_path=max_scope_path,
-                drift_probe_triggered=entropy_triggered,
-                evaluated_at=now,
+                ),
+                None,
             )
 
         if len(applicable) >= 2:
-            return EvaluationResponse(
-                decision=EvaluationDecision.NO_ADVICE,
-                reason=EvaluationReason.AMBIGUOUS_SCOPE,
-                scope_path=max_scope_path,
-                drift_probe_triggered=entropy_triggered,
-                evaluated_at=now,
+            return (
+                EvaluationResponse(
+                    decision=EvaluationDecision.NO_ADVICE,
+                    reason=EvaluationReason.AMBIGUOUS_SCOPE,
+                    scope_path=max_scope_path,
+                    drift_probe_triggered=entropy_triggered,
+                    evaluated_at=now,
+                ),
+                None,
             )
 
-        return self._evaluate_resolved_snapshot(
-            applicable[0],
-            req,
-            now=now,
-            entropy_triggered=entropy_triggered,
-            check_preconds=False,
+        return (
+            self._evaluate_resolved_snapshot(
+                applicable[0],
+                req,
+                now=now,
+                entropy_triggered=entropy_triggered,
+                check_preconds=False,
+            ),
+            applicable[0].source_revision.created_at,
         )
 
 

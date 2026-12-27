@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib.resources
+import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -36,6 +38,51 @@ ALLOWED_TRANSITIONS: dict[RuleState, frozenset[RuleState]] = {
 }
 
 InheritanceValidator = Callable[[RuleInput, int, RuleVersionRecord, int], None]
+
+_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}\Z")
+
+
+def extract_cohort_id_from_payload(payload_json: Any) -> str | None:
+    """Safely extract non-empty cohort_id from serialized worker_jobs.payload_json."""
+    if isinstance(payload_json, dict):
+        parsed: Any = payload_json
+    elif isinstance(payload_json, str):
+        try:
+            parsed = json.loads(payload_json)
+        except (ValueError, TypeError, RecursionError):
+            return None
+    else:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    cohort_id = parsed.get("cohort_id")
+    if type(cohort_id) is str and cohort_id.strip():
+        return cohort_id
+    return None
+
+
+def build_failed_cohort_summary(error: str, terminal_status: str) -> dict[str, str]:
+    """Build a sanitized, secret-free failure summary for eval_cohorts.summary_json."""
+    raw = error.strip() if isinstance(error, str) else ""
+    if ":" in raw:
+        prefix, rest = raw.split(":", 1)
+        code_candidate = prefix.strip()
+        if _ERROR_CODE_RE.fullmatch(code_candidate):
+            first_line = rest.strip().splitlines()[0] if rest.strip() else code_candidate
+            cleaned = "".join(ch for ch in first_line if ord(ch) >= 0x20 and ord(ch) != 0x7F)[:256]
+            return {
+                "error_code": code_candidate,
+                "message": cleaned or code_candidate,
+            }
+    if terminal_status == "PARKED":
+        return {
+            "error_code": "EVAL_COHORT_PARKED",
+            "message": "Cohort evaluation failed after exhausting maximum worker attempts",
+        }
+    return {
+        "error_code": "EVAL_COHORT_REJECTED",
+        "message": "Cohort evaluation job was permanently rejected",
+    }
 
 
 def bound_identifier(value: str, max_length: int) -> str:
@@ -330,6 +377,14 @@ class StorageRepository(Protocol):
         self, now: datetime, lease_seconds: int = 30
     ) -> WorkerJobRecord | None: ...
 
+    def lease_job_for_tenant(
+        self,
+        tenant_id: str,
+        job_id: str,
+        now: datetime,
+        lease_seconds: int = 30,
+    ) -> WorkerJobRecord | None: ...
+
     def renew_job_lease(
         self,
         tenant_id: str,
@@ -374,5 +429,7 @@ __all__ = [
     "StorageRepository",
     "SystemClock",
     "bound_identifier",
+    "build_failed_cohort_summary",
+    "extract_cohort_id_from_payload",
     "load_migration_sql",
 ]

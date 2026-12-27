@@ -203,6 +203,14 @@ def project_event_to_trace(event: EventEnvelope) -> RawTraceRecord | None:
     else:
         latency_ms = 0
 
+    try:
+        observation_copy = copy.deepcopy(dict(data))
+    except RecursionError as exc:
+        raise ValidationError(
+            "INVALID_EVENT_DATA",
+            "Event data exceeds maximum nesting depth",
+        ) from exc
+
     return RawTraceRecord(
         tenant_id=event.tenant_id,
         trace_record_id=bound_identifier(f"evt:{event.producer}:{event.event_id}", 128),
@@ -211,7 +219,7 @@ def project_event_to_trace(event: EventEnvelope) -> RawTraceRecord | None:
         tool=tool,
         input_shape={str(k): type(v).__name__ for k, v in data.items()},
         source_refs=source_refs,
-        observation=copy.deepcopy(dict(data)),
+        observation=observation_copy,
         result_status=_extract_result_status(event.type, data),
         independent_success=independent_success,
         cost_minor=cost_minor,
@@ -245,7 +253,8 @@ def build_memvm_event(
     assert_no_disallowed_keys(data)
     try:
         canonical_json(data)
-    except (TypeError, ValueError) as exc:
+        data_copy = copy.deepcopy(data)
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ValidationError(
             "INVALID_EVENT_DATA",
             "Event data must be valid finite JSON",
@@ -264,7 +273,7 @@ def build_memvm_event(
         occurred_at=ts,
         type=event_type,
         trace_id=trace_id,
-        data=copy.deepcopy(data),
+        data=data_copy,
     )
 
 
@@ -410,7 +419,7 @@ class EventService:
         # 5) Canonical finite-JSON digest over the full closed envelope
         try:
             canonical_digest = sha256_digest(event)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise ValidationError(
                 "INVALID_EVENT_DATA",
                 "Event data must be valid finite JSON",

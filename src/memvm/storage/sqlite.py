@@ -63,6 +63,8 @@ from memvm.storage.protocol import (
     PublishSourceResult,
     ScopedRoutingCandidate,
     bound_identifier,
+    build_failed_cohort_summary,
+    extract_cohort_id_from_payload,
     load_migration_sql,
 )
 
@@ -2236,7 +2238,7 @@ class SQLiteRepository:
 
         with self._write_tx() as conn:
             # Park any expired LEASED jobs that already exhausted max_attempts
-            conn.execute(
+            parked_rows = conn.execute(
                 """
                 UPDATE worker_jobs
                 SET status = 'PARKED',
@@ -2247,9 +2249,30 @@ class SQLiteRepository:
                 WHERE status = 'LEASED'
                   AND lease_expires_at <= ?
                   AND attempts >= max_attempts
+                RETURNING tenant_id, job_type, payload_json, last_error
                 """,
                 (now_str, now_str),
-            )
+            ).fetchall()
+            for parked in parked_rows:
+                if parked["job_type"] == JobType.EVAL_COHORT.value:
+                    cohort_id = extract_cohort_id_from_payload(parked["payload_json"])
+                    if cohort_id is not None:
+                        failed_summary = build_failed_cohort_summary(
+                            str(parked["last_error"] or ""), "PARKED"
+                        )
+                        conn.execute(
+                            """
+                            UPDATE eval_cohorts
+                            SET status = 'FAILED', summary_json = ?, updated_at = ?
+                            WHERE tenant_id = ? AND cohort_id = ? AND status = 'SEALED'
+                            """,
+                            (
+                                canonical_json(failed_summary),
+                                now_str,
+                                parked["tenant_id"],
+                                cohort_id,
+                            ),
+                        )
 
             candidate = conn.execute(
                 """
@@ -2281,6 +2304,55 @@ class SQLiteRepository:
             updated = conn.execute(
                 "SELECT * FROM worker_jobs WHERE job_id = ?",
                 (candidate["job_id"],),
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_worker_job(updated)
+
+    def lease_job_for_tenant(
+        self,
+        tenant_id: str,
+        job_id: str,
+        now: datetime,
+        lease_seconds: int = 30,
+    ) -> WorkerJobRecord | None:
+        now_utc = normalize_utc(now)
+        now_str = format_sqlite_utc(now_utc)
+        expires_utc = now_utc + timedelta(seconds=lease_seconds)
+        expires_str = format_sqlite_utc(expires_utc)
+
+        with self._write_tx() as conn:
+            candidate = conn.execute(
+                """
+                SELECT *
+                FROM worker_jobs
+                WHERE tenant_id = ?
+                  AND job_id = ?
+                  AND (
+                      (status = 'PENDING' AND available_at <= ? AND attempts < max_attempts)
+                      OR (status = 'LEASED' AND lease_expires_at <= ? AND attempts < max_attempts)
+                  )
+                """,
+                (tenant_id, job_id, now_str, now_str),
+            ).fetchone()
+            if candidate is None:
+                return None
+
+            lease_token = secrets.token_hex(16)
+            conn.execute(
+                """
+                UPDATE worker_jobs
+                SET status = 'LEASED',
+                    attempts = attempts + 1,
+                    lease_token = ?,
+                    lease_expires_at = ?,
+                    updated_at = ?
+                WHERE tenant_id = ? AND job_id = ?
+                """,
+                (lease_token, expires_str, now_str, tenant_id, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM worker_jobs WHERE tenant_id = ? AND job_id = ?",
+                (tenant_id, job_id),
             ).fetchone()
             assert updated is not None
             return self._row_to_worker_job(updated)
@@ -2463,7 +2535,7 @@ class SQLiteRepository:
         with self._write_tx() as conn:
             row = conn.execute(
                 """
-                SELECT attempts, max_attempts
+                SELECT job_type, payload_json, attempts, max_attempts
                 FROM worker_jobs
                 WHERE tenant_id = ?
                   AND job_id = ?
@@ -2516,6 +2588,19 @@ class SQLiteRepository:
             if cur.rowcount == 0:
                 conn.execute("ROLLBACK")
                 return None
+
+            if new_status in ("REJECTED", "PARKED") and row["job_type"] == JobType.EVAL_COHORT.value:
+                cohort_id = extract_cohort_id_from_payload(row["payload_json"])
+                if cohort_id is not None:
+                    failed_summary = build_failed_cohort_summary(error, new_status)
+                    conn.execute(
+                        """
+                        UPDATE eval_cohorts
+                        SET status = 'FAILED', summary_json = ?, updated_at = ?
+                        WHERE tenant_id = ? AND cohort_id = ? AND status = 'SEALED'
+                        """,
+                        (canonical_json(failed_summary), now_str, tenant_id, cohort_id),
+                    )
             return new_status
 
 

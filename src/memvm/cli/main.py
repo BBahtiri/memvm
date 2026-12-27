@@ -90,7 +90,13 @@ def _sanitize_pydantic_errors(errors: Sequence[dict[str, Any]]) -> str:
                         seg_str if _SAFE_LOC_SEGMENT_RE.fullmatch(seg_str) else "<field>"
                     )
         loc_str = ".".join(parts) if parts else "input"
-        msg = str(err.get("msg", err_type)).split("\n", 1)[0][:180]
+        raw_msg = str(err.get("msg", err_type))
+        if err_type == "json_invalid":
+            msg = "Malformed JSON input"
+        elif "Invalid isoformat string" in raw_msg:
+            msg = "Invalid RFC3339 timestamp format"
+        else:
+            msg = raw_msg.split("\n", 1)[0][:180]
         summaries.append(f"{loc_str}: {msg}")
     return "Validation failed: " + "; ".join(summaries) if summaries else "Validation failed"
 
@@ -236,7 +242,13 @@ def _cli_error_guard(*, as_json: bool) -> Iterator[None]:
             as_json=as_json,
         )
     except ValueError as exc:
-        _fail_cli("INVALID_ARGUMENT", str(exc), as_json=as_json)
+        raw_val_msg = str(exc)
+        safe_val_msg = (
+            "Invalid RFC3339 timestamp format"
+            if "Invalid isoformat string" in raw_val_msg
+            else raw_val_msg
+        )
+        _fail_cli("INVALID_ARGUMENT", safe_val_msg, as_json=as_json)
     except OSError as exc:
         _fail_cli("IO_ERROR", str(exc), as_json=as_json)
 
@@ -860,16 +872,7 @@ def cmd_eval_run(
             )
 
             worker = EvaluationWorker(repo=repo, clock=clock)
-            max_steps = 100
-            for _ in range(max_steps):
-                current_job = repo.get_job(tenant, job.job_id)
-                if current_job is None or current_job.status not in (
-                    JobStatus.PENDING,
-                    JobStatus.LEASED,
-                ):
-                    break
-                if not worker.run_once():
-                    break
+            worker.run_job(tenant, job.job_id)
 
             finished_job = repo.get_job(tenant, job.job_id)
             if finished_job is None:

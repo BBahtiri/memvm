@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 import re
 import sys
 import unittest
@@ -391,7 +392,7 @@ class TestPostgresStorageContract(unittest.TestCase):
         # Pointer insert -> ascending source_pointers FOR UPDATE -> single ascending rule_versions FOR UPDATE
         self.assertEqual([p[1][1] for p in ptr_lock_entries], ["child-src", "large-amount"])
         self.assertEqual(len(rv_lock_entries), 1)
-        self.assertIn("ORDER BY rule_id ASC, version ASC", rv_lock_entries[0][1])
+        self.assertIn('ORDER BY rule_id COLLATE "C" ASC, version ASC', rv_lock_entries[0][1])
         self.assertLess(insert_ptr_idx, ptr_lock_entries[0][0])
         self.assertLess(ptr_lock_entries[-1][0], rv_lock_entries[0][0])
 
@@ -584,7 +585,7 @@ class TestPostgresStorageContract(unittest.TestCase):
                 rv_idx, rv_sql, rv_params = rv_locks[0]
                 self.assertGreater(rv_idx, ptr_locks[-1][0])
                 self.assertIn("UNNEST(%s::text[], %s::bigint[])", rv_sql)
-                self.assertIn("ORDER BY rule_id ASC, version ASC", rv_sql)
+                self.assertIn('ORDER BY rule_id COLLATE "C" ASC, version ASC', rv_sql)
                 assert rv_params is not None
                 self.assertEqual(rv_params[1], ["a", "z"])
                 self.assertEqual(rv_params[2], [1, 1])
@@ -1793,6 +1794,237 @@ class TestPostgresStorageContract(unittest.TestCase):
             self.assertEqual(len(opened), 1)
             self.assertFalse(opened[0].closed)
         self.assertTrue(opened[0].closed)
+
+    def test_enqueue_and_finalize_use_db_clock_timestamp_and_returning(self) -> None:
+        db_ts = self.now + timedelta(seconds=42)
+
+        # 1) enqueue_job with use_db_clock_for_leases=True uses clock_timestamp() & RETURNING
+        conn_enq = RecordingConnection(
+            responses=[
+                _QueuedResponse(
+                    rows=[{"available_at": db_ts, "created_at": db_ts, "updated_at": db_ts}]
+                )
+            ]
+        )
+        repo_db = PostgresRepository(
+            connection_factory=lambda: conn_enq, use_db_clock_for_leases=True
+        )
+        enq = repo_db.enqueue_job("acme", "DRIFT_PROBE", {"source_id": "*"}, self.now)
+        self.assertIn("clock_timestamp()", conn_enq.statements[0])
+        self.assertIn("RETURNING available_at, created_at, updated_at", conn_enq.statements[0])
+        self.assertEqual(enq.available_at, db_ts)
+        self.assertEqual(enq.created_at, db_ts)
+        self.assertEqual(enq.updated_at, db_ts)
+
+        # 2) finalize_cohort_atomic with use_db_clock_for_leases=True uses clock_timestamp() & RETURNING
+        conn_fin = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"status": "FROZEN"}]),
+                _QueuedResponse(rowcount=1),
+                _QueuedResponse(
+                    rows=[{"available_at": db_ts, "created_at": db_ts, "updated_at": db_ts}]
+                ),
+            ]
+        )
+        repo_fin = PostgresRepository(
+            connection_factory=lambda: conn_fin, use_db_clock_for_leases=True
+        )
+        fin_job = repo_fin.finalize_cohort_atomic("acme", "coh-dbclk", self.now)
+        self.assertIn("clock_timestamp()", conn_fin.statements[2])
+        self.assertIn("RETURNING available_at, created_at, updated_at", conn_fin.statements[2])
+        self.assertEqual(fin_job.available_at, db_ts)
+        self.assertEqual(fin_job.created_at, db_ts)
+        self.assertEqual(fin_job.updated_at, db_ts)
+
+        # 3) finalize_cohort_atomic with use_db_clock_for_leases=False binds explicit now_utc
+        conn_fin_fake = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"status": "FROZEN"}]),
+                _QueuedResponse(rowcount=1),
+                _QueuedResponse(rowcount=1),
+            ]
+        )
+        repo_fin_fake = PostgresRepository(
+            connection_factory=lambda: conn_fin_fake, use_db_clock_for_leases=False
+        )
+        fin_fake = repo_fin_fake.finalize_cohort_atomic("acme", "coh-fakeclk", self.now)
+        self.assertNotIn("clock_timestamp()", conn_fin_fake.statements[2])
+        self.assertEqual(fin_fake.available_at, self.now)
+
+    def test_fail_job_eval_cohort_marks_sealed_cohort_failed_and_fences_expired_lease(self) -> None:
+        # 1) Permanent reject on EVAL_COHORT updates eval_cohorts to FAILED in same transaction
+        conn_rej = RecordingConnection(
+            responses=[
+                _QueuedResponse(
+                    rows=[
+                        {
+                            "job_type": "EVAL_COHORT",
+                            "payload_json": '{"cohort_id":"coh-leak"}',
+                            "attempts": 1,
+                            "max_attempts": 10,
+                        }
+                    ]
+                ),
+                _QueuedResponse(rowcount=1),  # UPDATE worker_jobs
+                _QueuedResponse(rowcount=1),  # UPDATE eval_cohorts
+            ]
+        )
+        repo_rej = PostgresRepository(
+            connection_factory=lambda: conn_rej, use_db_clock_for_leases=True
+        )
+        status_rej = repo_rej.fail_job(
+            "acme",
+            "job-eval-1",
+            "tok-live",
+            "SPLIT_LEAKAGE_DETECTED: Leakage across splits",
+            None,
+            True,
+            self.now,
+        )
+        self.assertEqual(status_rej, "REJECTED")
+        self.assertEqual(conn_rej.commits, 1)
+        self.assertEqual(len(conn_rej.statements), 3)
+        self.assertIn("UPDATE eval_cohorts SET status = 'FAILED'", conn_rej.statements[2])
+        self.assertIn("AND status = 'SEALED'", conn_rej.statements[2])
+        summary_param = conn_rej.executed[2][1]
+        assert summary_param is not None
+        self.assertEqual(
+            json.loads(summary_param[0]),
+            {"error_code": "SPLIT_LEAKAGE_DETECTED", "message": "Leakage across splits"},
+        )
+
+        # 2) 10-attempt PARKED EVAL_COHORT updates eval_cohorts to FAILED without leaking raw error text
+        conn_park = RecordingConnection(
+            responses=[
+                _QueuedResponse(
+                    rows=[
+                        {
+                            "job_type": "EVAL_COHORT",
+                            "payload_json": '{"cohort_id":"coh-park"}',
+                            "attempts": 10,
+                            "max_attempts": 10,
+                        }
+                    ]
+                ),
+                _QueuedResponse(rowcount=1),
+                _QueuedResponse(rowcount=1),
+            ]
+        )
+        repo_park = PostgresRepository(
+            connection_factory=lambda: conn_park, use_db_clock_for_leases=True
+        )
+        status_park = repo_park.fail_job(
+            "acme",
+            "job-eval-2",
+            "tok-live",
+            "RuntimeError: password=pg-secret-123",
+            5.0,
+            False,
+            self.now,
+        )
+        self.assertEqual(status_park, "PARKED")
+        self.assertEqual(conn_park.commits, 1)
+        self.assertIn("UPDATE eval_cohorts SET status = 'FAILED'", conn_park.statements[2])
+        park_summary = json.loads(conn_park.executed[2][1][0])  # type: ignore[index]
+        self.assertEqual(park_summary["error_code"], "EVAL_COHORT_PARKED")
+        self.assertNotIn("pg-secret-123", str(park_summary))
+
+        # 3) Expired lease (UPDATE rowcount=0) rolls back and NEVER touches eval_cohorts
+        conn_lost = RecordingConnection(
+            responses=[
+                _QueuedResponse(
+                    rows=[
+                        {
+                            "job_type": "EVAL_COHORT",
+                            "payload_json": '{"cohort_id":"coh-lost"}',
+                            "attempts": 10,
+                            "max_attempts": 10,
+                        }
+                    ]
+                ),
+                _QueuedResponse(rowcount=0),  # lease expired between SELECT and UPDATE
+            ]
+        )
+        repo_lost = PostgresRepository(
+            connection_factory=lambda: conn_lost, use_db_clock_for_leases=True
+        )
+        self.assertIsNone(
+            repo_lost.fail_job("acme", "job-eval-3", "tok-expired", "boom", 0.0, True, self.now)
+        )
+        self.assertEqual(conn_lost.rollbacks, 1)
+        self.assertEqual(conn_lost.commits, 0)
+        self.assertFalse(any("UPDATE eval_cohorts" in s for s in conn_lost.statements))
+
+    def test_lease_job_for_tenant_and_pool_closed_broken_guards(self) -> None:
+        # 1) lease_job_for_tenant filters strictly by tenant_id & job_id with FOR UPDATE SKIP LOCKED
+        leased_row = {
+            "job_id": "job-target-1",
+            "tenant_id": "acme",
+            "job_type": "EVAL_COHORT",
+            "payload_json": '{"cohort_id":"coh-1"}',
+            "status": "LEASED",
+            "attempts": 1,
+            "max_attempts": 10,
+            "lease_token": "tok-1",
+            "lease_expires_at": self.now + timedelta(seconds=30),
+            "available_at": self.now,
+            "last_error": None,
+            "result_json": None,
+            "created_at": self.now,
+            "updated_at": self.now,
+        }
+        conn_t = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"job_id": "job-target-1"}]),
+                _QueuedResponse(rows=[leased_row]),
+            ]
+        )
+        repo_t = PostgresRepository(
+            connection_factory=lambda: conn_t, use_db_clock_for_leases=True
+        )
+        claimed = repo_t.lease_job_for_tenant("acme", "job-target-1", self.now, 30)
+        assert claimed is not None
+        self.assertEqual(claimed.job_id, "job-target-1")
+        self.assertIn("WHERE tenant_id = %s AND job_id = %s", conn_t.statements[0])
+        self.assertIn("FOR UPDATE SKIP LOCKED", conn_t.statements[0])
+        self.assertIn("clock_timestamp()", conn_t.statements[0])
+
+        # 2) Closed repository raises RuntimeError on subsequent operations
+        repo_t.close()
+        with self.assertRaisesRegex(RuntimeError, "PostgresRepository is closed"):
+            repo_t.get_job("acme", "job-target-1")
+
+        # 3) Pooled connections with broken=True are discarded in both _acquire_connection & _release_connection
+        broken_pooled = RecordingConnection()
+        broken_pooled.broken = True  # type: ignore[attr-defined]
+        healthy_fresh = RecordingConnection(
+            responses=[
+                _QueuedResponse(rowcount=0),
+                _QueuedResponse(rows=[]),
+            ]
+        )
+        opened: list[RecordingConnection] = []
+        pool_repo = PostgresRepository(dsn="postgresql://stub")
+        pool_repo._pool.put_nowait(broken_pooled)
+
+        def _open_next() -> RecordingConnection:
+            opened.append(healthy_fresh)
+            return healthy_fresh
+
+        pool_repo._open_dsn_connection = _open_next  # type: ignore[method-assign]
+        self.assertIsNone(pool_repo.get_source("acme", "missing"))
+        self.assertTrue(broken_pooled.closed)
+        self.assertEqual(len(opened), 1)
+
+        # Acquiring, marking broken, and releasing discards & closes conn without returning it to pool
+        conn_out, owned = pool_repo._acquire_connection()
+        self.assertIs(conn_out, healthy_fresh)
+        self.assertTrue(owned)
+        conn_out.broken = True
+        pool_repo._release_connection(conn_out, owned=owned)
+        self.assertTrue(healthy_fresh.closed)
+        self.assertTrue(pool_repo._pool.empty())
+        pool_repo.close()
 
 
 if __name__ == "__main__":

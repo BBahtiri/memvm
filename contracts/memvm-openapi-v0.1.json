@@ -111,7 +111,7 @@
           },
           "min_pairs": {
             "default": 20,
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 1.0,
             "title": "Min Pairs",
             "type": "integer"
@@ -130,7 +130,7 @@
           },
           "sample_count": {
             "default": 100,
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 1.0,
             "title": "Sample Count",
             "type": "integer"
@@ -232,7 +232,7 @@
         "description": "Response for POST /v1/cohorts/{cohort_id}/pairs.",
         "properties": {
           "added": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 0.0,
             "title": "Added",
             "type": "integer"
@@ -279,7 +279,7 @@
             "type": "number"
           },
           "min_pairs": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 1.0,
             "title": "Min Pairs",
             "type": "integer"
@@ -293,7 +293,7 @@
             "type": "string"
           },
           "sample_count": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 1.0,
             "title": "Sample Count",
             "type": "integer"
@@ -1133,7 +1133,7 @@
             "type": "string"
           },
           "critical_regressions": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 0.0,
             "title": "Critical Regressions",
             "type": "integer"
@@ -1164,7 +1164,7 @@
             "type": "string"
           },
           "ineligible_count": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 0.0,
             "title": "Ineligible Count",
             "type": "integer"
@@ -1200,7 +1200,7 @@
             "$ref": "#/components/schemas/CSMethod"
           },
           "pending_count": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 0.0,
             "title": "Pending Count",
             "type": "integer"
@@ -1217,7 +1217,7 @@
             "type": "boolean"
           },
           "sample_count": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 0.0,
             "title": "Sample Count",
             "type": "integer"
@@ -1263,7 +1263,7 @@
             "title": "Ucb"
           },
           "unresolved_gaps": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 0.0,
             "title": "Unresolved Gaps",
             "type": "integer"
@@ -1344,7 +1344,7 @@
           },
           "min_samples": {
             "default": 20,
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 1.0,
             "title": "Min Samples",
             "type": "integer"
@@ -1443,7 +1443,7 @@
           },
           "min_samples": {
             "default": 20,
-            "maximum": 9.223372036854776e+18,
+            "maximum": 2147483647.0,
             "minimum": 1.0,
             "title": "Min Samples",
             "type": "integer"
@@ -1532,6 +1532,7 @@
           },
           "outcome_delay_s": {
             "default": 0.0,
+            "maximum": 315360000.0,
             "minimum": 0.0,
             "title": "Outcome Delay S",
             "type": "number"
@@ -1621,6 +1622,7 @@
             "type": "string"
           },
           "outcome_delay_s": {
+            "maximum": 315360000.0,
             "minimum": 0.0,
             "title": "Outcome Delay S",
             "type": "number"
