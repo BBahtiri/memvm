@@ -56,6 +56,34 @@ def exact_binomial_upper_alarm(
     return runs, 0.0
 
 
+def wilson_interval(
+    successes: int, total: int, z: float = 1.959963984540054
+) -> tuple[float, float]:
+    """Compute a two-sided Wilson score confidence interval ``(low, high)`` bounded in ``[0, 1]``."""
+    if type(total) is not int or total < 1:
+        raise ValidationError("INVALID_SIMULATION_PARAMS", "total must be a positive integer")
+    if type(successes) is not int or successes < 0 or successes > total:
+        raise ValidationError(
+            "INVALID_SIMULATION_PARAMS", "successes must be an integer in [0, total]"
+        )
+    if isinstance(z, bool) or not isinstance(z, (int, float)):
+        raise ValidationError("INVALID_SIMULATION_PARAMS", "z must be a positive finite float")
+    z_val = float(z)
+    if not math.isfinite(z_val) or z_val <= 0.0:
+        raise ValidationError("INVALID_SIMULATION_PARAMS", "z must be a positive finite float")
+
+    p_hat = successes / total
+    z_sq = z_val * z_val
+    denom = 1.0 + z_sq / total
+    center = (p_hat + z_sq / (2.0 * total)) / denom
+    half = (
+        z_val * math.sqrt((p_hat * (1.0 - p_hat)) / total + z_sq / (4.0 * total * total))
+    ) / denom
+    low = max(0.0, center - half)
+    high = min(1.0, center + half)
+    return low, high
+
+
 def run_coverage_simulation(
     runs: int = 120,
     trials_per_run: int = 150,
@@ -111,7 +139,7 @@ def run_coverage_simulation(
             null_misses += 1
 
     # 2. Harmful skill under generous graders (45% and 70% false-pass rates, 0% false negatives)
-    def _run_harmful_grader(false_pass_rate: float) -> tuple[float, float]:
+    def _run_harmful_grader(false_pass_rate: float) -> tuple[int, int]:
         retired = 0
         naive_retained = 0
         for _ in range(runs):
@@ -129,10 +157,10 @@ def run_coverage_simulation(
                 retired += 1
             if (obs_with_sum / trials_per_run) >= 0.50:
                 naive_retained += 1
-        return retired / runs, naive_retained / runs
+        return retired, naive_retained
 
-    retire_rate_45, naive_keep_45 = _run_harmful_grader(0.45)
-    retire_rate_70, naive_keep_70 = _run_harmful_grader(0.70)
+    retire_count_45, naive_count_45 = _run_harmful_grader(0.45)
+    retire_count_70, naive_count_70 = _run_harmful_grader(0.70)
 
     return {
         "runs": runs,
@@ -142,16 +170,19 @@ def run_coverage_simulation(
         "method": "WSR_EB",
         "null_misses": null_misses,
         "null_empirical_miscoverage_rate": null_misses / runs,
+        "null_empirical_miscoverage_ci95": list(wilson_interval(null_misses, runs)),
         "binomial_alarm_max_misses": max_misses,
         "binomial_alarm_tail_prob": tail_prob,
         "binomial_alarm_triggered": null_misses > max_misses,
         "alarm_interpretation": (
             "One-sided exact binomial falsification alarm (NOT a mathematical coverage proof)"
         ),
-        "harmful_retire_rate_45_fp": retire_rate_45,
-        "harmful_retire_rate_70_fp": retire_rate_70,
-        "naive_retention_rate_45_fp": naive_keep_45,
-        "naive_retention_rate_70_fp": naive_keep_70,
+        "harmful_retire_rate_45_fp": retire_count_45 / runs,
+        "harmful_retire_rate_45_fp_ci95": list(wilson_interval(retire_count_45, runs)),
+        "harmful_retire_rate_70_fp": retire_count_70 / runs,
+        "harmful_retire_rate_70_fp_ci95": list(wilson_interval(retire_count_70, runs)),
+        "naive_retention_rate_45_fp": naive_count_45 / runs,
+        "naive_retention_rate_70_fp": naive_count_70 / runs,
         "dgp": {
             "null_p_with": null_p,
             "null_p_without": null_p,
@@ -170,4 +201,4 @@ def run_coverage_simulation(
     }
 
 
-__all__ = ["exact_binomial_upper_alarm", "run_coverage_simulation"]
+__all__ = ["exact_binomial_upper_alarm", "run_coverage_simulation", "wilson_interval"]

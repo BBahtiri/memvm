@@ -451,7 +451,9 @@ class PawlWatchdog:
             seq = int(trial["assignment_seq"])
             if seq > expected_seq:
                 prefix_broken = True
-                unresolved_gaps += seq - expected_seq
+                # Count each missing-sequence discontinuity once so unresolved_gaps stays
+                # bounded by 2 * len(trials) and fits PostgreSQL 32-bit INT even for 64-bit seqs.
+                unresolved_gaps += 1
             expected_seq = seq + 1
 
             if not bool(trial["eligible"]):

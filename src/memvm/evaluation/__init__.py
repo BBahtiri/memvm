@@ -15,6 +15,7 @@ from memvm.evaluation.pawl import (
 from memvm.evaluation.simulation import (
     exact_binomial_upper_alarm,
     run_coverage_simulation,
+    wilson_interval,
 )
 
 __all__ = [
@@ -27,6 +28,7 @@ __all__ = [
     "riemann_zeta",
     "run_coverage_simulation",
     "score_cohort",
+    "wilson_interval",
     "write_skill_watchdog_artifacts",
     "wsr_empirical_bernstein_cs",
 ]

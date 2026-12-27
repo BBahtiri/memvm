@@ -41,6 +41,7 @@ from memvm.evaluation.pawl import (
 from memvm.evaluation.simulation import (
     exact_binomial_upper_alarm,
     run_coverage_simulation,
+    wilson_interval,
 )
 from memvm.storage.protocol import FakeClock
 from memvm.storage.sqlite import SQLiteRepository
@@ -949,6 +950,53 @@ class TestEvaluationAndPawl(unittest.TestCase):
         self.assertGreaterEqual(sim["harmful_retire_rate_45_fp"], 0.80)
         self.assertGreater(sim["harmful_retire_rate_70_fp"], 0.0)
 
+        # Ruling 6: 95% Wilson score uncertainty intervals bounded in [0.0, 1.0]
+        w_zero = wilson_interval(0, 120)
+        self.assertEqual(w_zero[0], 0.0)
+        self.assertGreater(w_zero[1], 0.0)
+        self.assertLess(w_zero[1], 0.04)
+
+        w_all = wilson_interval(120, 120)
+        self.assertGreater(w_all[0], 0.96)
+        self.assertEqual(w_all[1], 1.0)
+
+        w_half = wilson_interval(60, 120)
+        self.assertAlmostEqual(w_half[0] + w_half[1], 1.0, places=12)
+        self.assertLess(w_half[0], 0.5)
+        self.assertGreater(w_half[1], 0.5)
+
+        for bad_args in ((-1, 10), (11, 10), (0, 0), (True, 10)):
+            with self.assertRaises(ValidationError):
+                wilson_interval(*bad_args)  # type: ignore[arg-type]
+
+        for ci_key, rate_key in (
+            ("null_empirical_miscoverage_ci95", "null_empirical_miscoverage_rate"),
+            ("harmful_retire_rate_45_fp_ci95", "harmful_retire_rate_45_fp"),
+            ("harmful_retire_rate_70_fp_ci95", "harmful_retire_rate_70_fp"),
+        ):
+            self.assertIn(ci_key, sim)
+            ci = sim[ci_key]
+            self.assertIsInstance(ci, list)
+            self.assertEqual(len(ci), 2)
+            low, high = ci
+            self.assertGreaterEqual(low, 0.0)
+            self.assertLessEqual(high, 1.0)
+            self.assertLessEqual(low, sim[rate_key])
+            self.assertGreaterEqual(high, sim[rate_key])
+
+        self.assertEqual(
+            sim["null_empirical_miscoverage_ci95"],
+            list(wilson_interval(sim["null_misses"], sim["runs"])),
+        )
+        self.assertEqual(
+            sim["harmful_retire_rate_45_fp_ci95"],
+            list(wilson_interval(round(sim["harmful_retire_rate_45_fp"] * sim["runs"]), sim["runs"])),
+        )
+        self.assertEqual(
+            sim["harmful_retire_rate_70_fp_ci95"],
+            list(wilson_interval(round(sim["harmful_retire_rate_70_fp"] * sim["runs"]), sim["runs"])),
+        )
+
         dgp = sim["dgp"]
         self.assertEqual(dgp["harmful_p_with"], 0.20)
         self.assertEqual(dgp["harmful_p_without"], 0.80)
@@ -970,6 +1018,78 @@ class TestEvaluationAndPawl(unittest.TestCase):
             p_without=0.80,
         )
         self.assertEqual(sim, sim_repeat)
+
+    def test_pawl_large_64bit_assignment_seq_unresolved_gaps_fits_int32(self) -> None:
+        exp = self.watchdog.register_experiment(
+            self.tenant_id,
+            PawlExperimentCreateRequest(
+                experiment_id="exp-large-seq-64bit",
+                subject_kind="SKILL",
+                subject_id="large-seq-skill",
+                subject_revision_digest=self.digest,
+                mode=TrialMode.PAIRED,
+                evaluator_version="eval-v1",
+                assignment_policy="paired-shadow",
+                min_samples=20,
+            ),
+            actor="reviewer-1",
+        )
+        # Valid 64-bit BIGINT assignment_seq exceeding 32-bit PostgreSQL INT max (2**31 - 1)
+        large_seq = 10_000_000_000
+        self.watchdog.record_trial(
+            self.tenant_id,
+            exp.experiment_id,
+            PawlTrialInput(
+                trial_id="t-huge-1",
+                assignment_seq=large_seq,
+                eligible=True,
+                baseline_score=0.0,
+                reward=1.0,
+            ),
+        )
+        cert_single = self.watchdog.evaluate_experiment(self.tenant_id, exp.experiment_id)
+        self.assertEqual(cert_single.resolved_prefix_seq, 0)
+        self.assertEqual(cert_single.sample_count, 0)
+        self.assertEqual(cert_single.unresolved_gaps, 2)
+        self.assertLessEqual(cert_single.unresolved_gaps, 2**31 - 1)
+        self.assertEqual(cert_single.decision, PawlDecision.PROBATION)
+        self.assertEqual(cert_single.diagnostic_code, PawlDiagnostic.UNRESOLVED_PREFIX_GAP)
+
+        # Add seq=1 plus a second huge discontinuity -> still bounded by 2 * len(trials)
+        self.watchdog.record_trial(
+            self.tenant_id,
+            exp.experiment_id,
+            PawlTrialInput(
+                trial_id="t-seq-1",
+                assignment_seq=1,
+                eligible=True,
+                baseline_score=0.0,
+                reward=1.0,
+            ),
+        )
+        self.watchdog.record_trial(
+            self.tenant_id,
+            exp.experiment_id,
+            PawlTrialInput(
+                trial_id="t-huge-2",
+                assignment_seq=large_seq + 5_000_000_000,
+                eligible=True,
+                baseline_score=0.0,
+                reward=1.0,
+            ),
+        )
+        cert_multi = self.watchdog.evaluate_experiment(self.tenant_id, exp.experiment_id)
+        self.assertEqual(cert_multi.resolved_prefix_seq, 1)
+        self.assertEqual(cert_multi.sample_count, 1)
+        self.assertEqual(cert_multi.unresolved_gaps, 4)
+        self.assertLessEqual(cert_multi.unresolved_gaps, 2**31 - 1)
+        self.assertEqual(cert_multi.decision, PawlDecision.PROBATION)
+        self.assertEqual(cert_multi.diagnostic_code, PawlDiagnostic.UNRESOLVED_PREFIX_GAP)
+
+        # Verify both certificates persisted cleanly via save_pawl_certificate
+        saved = self.repo.list_pawl_certificates(self.tenant_id, "SKILL", "large-seq-skill")
+        self.assertEqual(len(saved), 2)
+        self.assertTrue(all(c.unresolved_gaps <= 2**31 - 1 for c in saved))
 
     def test_pawl_additional_edge_cases(self) -> None:
         # Howard empty intersection on extreme non-stationary shift (100 x=1.0 then 100 x=0.0)
