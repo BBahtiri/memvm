@@ -1651,6 +1651,121 @@ class TestApiV1(unittest.TestCase):
                     resp = self.client.request(method, path, json=body, headers=role_headers[role])
                     self._assert_error_envelope(resp, status_code=403, code="INSUFFICIENT_ROLE")
 
+    # ------------------------------------------------------------------
+    # 11. Regression tests for review findings
+    # ------------------------------------------------------------------
+
+    def test_idempotent_replay_of_superseded_source_reports_pointer_current_revision(self) -> None:
+        pub = self._auth(subject="pub-1", roles=["publisher"])
+
+        rev1_payload = {
+            "revision": 1,
+            "threshold_minor": 5000,
+            "valid_until": "2030-01-01T00:00:00Z",
+        }
+        rev2_payload = {
+            "revision": 2,
+            "threshold_minor": 8000,
+            "valid_until": "2030-01-01T00:00:00Z",
+        }
+
+        r1 = self.client.put("/v1/sources/s-replay", json=rev1_payload, headers=pub)
+        self.assertEqual(r1.status_code, 201, r1.text)
+        self.assertEqual(r1.json()["current_revision"], 1)
+
+        r2 = self.client.put("/v1/sources/s-replay", json=rev2_payload, headers=pub)
+        self.assertEqual(r2.status_code, 201, r2.text)
+        self.assertEqual(r2.json()["current_revision"], 2)
+
+        # Idempotent replay of superseded revision 1 must report actual pointer head (2)
+        r1_replay = self.client.put("/v1/sources/s-replay", json=rev1_payload, headers=pub)
+        self.assertEqual(r1_replay.status_code, 200, r1_replay.text)
+        body = r1_replay.json()
+        self.assertFalse(body["created"])
+        self.assertEqual(body["current_revision"], 2)
+        self.assertEqual(body["revision"]["revision"], 1)
+        self.assertEqual(body["revision"]["threshold_minor"], 5000)
+        self.assertEqual(body["quarantined_rules"], [])
+
+    def test_benign_rule_typos_do_not_audit_while_exec_probes_do(self) -> None:
+        pub = self._auth(subject="pub-1", roles=["publisher"])
+
+        self.assertEqual(
+            self.client.put(
+                "/v1/sources/s-typo",
+                json={
+                    "revision": 1,
+                    "threshold_minor": 5000,
+                    "valid_until": "2030-01-01T00:00:00Z",
+                },
+                headers=pub,
+            ).status_code,
+            201,
+        )
+
+        valid_base = {
+            "source_id": "s-typo",
+            "source_revision": 1,
+            "tool": "refund.reserve",
+            "currency": "USD",
+            "operator": "GTE",
+            "action": "SUGGEST_REVIEW",
+            "scope_path": "base/tool:refund.reserve",
+        }
+
+        # Benign formatting typos (currency, scope_path, tool, source_id) -> 422 INVALID_RULE_INPUT, ZERO security_rejections
+        benign_patches = [
+            {"currency": "usd"},
+            {"currency": "US1"},
+            {"scope_path": "wrong/scope"},
+            {"scope_path": "base/workflow:missing-tool-tier"},
+            {"tool": "badtool"},
+            {"source_id": "bad source"},
+        ]
+        for idx, patch in enumerate(benign_patches, start=1):
+            with self.subTest(benign_patch=patch):
+                resp = self.client.put(
+                    f"/v1/rules/r-typo-{idx}/versions/1",
+                    json={**valid_base, **patch},
+                    headers=pub,
+                )
+                self._assert_error_envelope(resp, status_code=422, code="INVALID_RULE_INPUT")
+                self.assertEqual(self.repo.list_security_rejections("acme"), [])
+
+        # Executable / script / URL / shell / filesystem-path / extra probes MUST each persist 1 sanitized row
+        probes = [
+            {
+                **valid_base,
+                "preconditions": [{"field": "note", "operator": "EQ", "value": "import os"}],
+            },
+            {
+                **valid_base,
+                "preconditions": [
+                    {"field": "note", "operator": "EQ", "value": "https://evil.example/x.sh"}
+                ],
+            },
+            {
+                **valid_base,
+                "preconditions": [{"field": "note", "operator": "EQ", "value": "$(whoami)"}],
+            },
+            {
+                **valid_base,
+                "preconditions": [{"field": "note", "operator": "EQ", "value": "/etc/passwd"}],
+            },
+            {**valid_base, "script": "eval('1')"},
+        ]
+        for expected_count, probe_body in enumerate(probes, start=1):
+            with self.subTest(probe_index=expected_count):
+                resp = self.client.put(
+                    f"/v1/rules/r-probe-{expected_count}/versions/1",
+                    json=probe_body,
+                    headers=pub,
+                )
+                self._assert_error_envelope(resp, status_code=422, code="INVALID_RULE_INPUT")
+                rejs = self.repo.list_security_rejections("acme")
+                self.assertEqual(len(rejs), expected_count)
+                self.assertTrue(all(r.reason_code == "INVALID_RULE_INPUT" for r in rejs))
+
 
 if __name__ == "__main__":
     unittest.main()

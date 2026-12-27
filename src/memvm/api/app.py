@@ -38,15 +38,12 @@ from memvm.storage.protocol import (
 _RULE_COMPILE_PATH_RE = re.compile(r"^/v1/rules/[^/]+/versions/[^/]+/?\Z")
 _SAFE_LOC_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}\Z")
 _RULE_SECURITY_MSG_KEYWORDS: tuple[str, ...] = (
-    "code",
-    "script",
-    "shell",
-    "url",
-    "uri",
-    "filesystem",
-    "path",
-    "control character",
-    "safe identifier",
+    "must not contain code",
+    "scripts, or shell commands",
+    "must not contain shell metacharacters",
+    "must not contain urls or executable uri schemes",
+    "must not contain filesystem paths",
+    "must not contain control characters",
 )
 _HTTP_STATUS_CODES: dict[int, str] = {
     400: "BAD_REQUEST",
@@ -106,7 +103,7 @@ def _is_security_rule_validation_error(errors: Sequence[dict[str, Any]]) -> bool
 
         if err_type == "extra_forbidden":
             return True
-        if loc_strs and loc_strs[-1] in ("operator", "action"):
+        if err_type != "missing" and loc_strs and loc_strs[-1] in ("operator", "action"):
             return True
         if err_type == "value_error" and any(
             kw in msg_lower for kw in _RULE_SECURITY_MSG_KEYWORDS

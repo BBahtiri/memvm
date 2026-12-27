@@ -376,11 +376,16 @@ def build_v1_router(ctx: ApiContext) -> APIRouter:
             req=req,
             actor=principal.subject,
         )
+        current_revision = result.revision.revision
+        if not result.created:
+            pointer = ctx.repo.get_source(principal.tenant_id, source_id)
+            if pointer is not None:
+                current_revision = pointer[0]
         response.status_code = 201 if result.created else 200
         return SourcePublishResponse(
             created=result.created,
             source_id=source_id,
-            current_revision=result.revision.revision,
+            current_revision=current_revision,
             revision=result.revision,
             quarantined_rules=[
                 QuarantinedRuleSummary.model_validate(item) for item in result.quarantined_rules
