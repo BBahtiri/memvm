@@ -324,7 +324,8 @@ class TestEvaluationWorker(unittest.TestCase):
         self.assertIsNone(crit_coh["summary"]["paired_difference"])
         self.assertIn("memvm_shadow_regressions_total 0", self.metrics.render_prometheus())
 
-        # Case C: Late critical regression on already-ACTIVE rule keeps rule ACTIVE and increments metric
+        # Case C: Late critical regression on already-ACTIVE rule keeps rule ACTIVE and marks BLOCKED_REGRESSION
+        # (Per Ruling 7, routes_v1.py is the single canonical emission point for memvm_shadow_regressions_total)
         self._promote_rule("r-good", version=1, transition_id="tx-prom-good")
         self._create_cohort("coh-late-active", rule_id="r-good", candidate_version=1, min_pairs=1)
         self.repo.add_pairs(
@@ -355,7 +356,7 @@ class TestEvaluationWorker(unittest.TestCase):
         assert late_coh is not None
         self.assertEqual(late_coh["status"], CohortStatus.COMPLETED.value)
         self.assertEqual(late_coh["summary"]["recommendation"], "BLOCKED_REGRESSION")
-        self.assertIn("memvm_shadow_regressions_total 1", self.metrics.render_prometheus())
+        self.assertIn("memvm_shadow_regressions_total 0", self.metrics.render_prometheus())
 
     # ------------------------------------------------------------------
     # 2. EVAL_COHORT: cross-cohort split leakage -> immediate REJECTED
@@ -1114,6 +1115,53 @@ class TestEvaluationWorker(unittest.TestCase):
             r_fin = client.post("/v1/cohorts/coh-api/finalize", headers=rev_h)
             self.assertEqual(r_fin.status_code, 202)
 
+            # 1b) Late critical EVAL pair on ACTIVE rule via API + finalize -> must count ONCE (not double-counted)
+            self.assertEqual(
+                client.post(
+                    "/v1/cohorts",
+                    json={
+                        "cohort_id": "coh-api-crit",
+                        "rule_id": "r-api",
+                        "candidate_version": 1,
+                        "use_case": "api-crit-test",
+                        "model_revision": "m1",
+                        "tool_set": ["refund.reserve"],
+                        "source_id": "src-api",
+                        "source_revision": 1,
+                        "target_population": "all",
+                        "min_pairs": 1,
+                    },
+                    headers=rev_h,
+                ).status_code,
+                201,
+            )
+            self.assertEqual(
+                client.post(
+                    "/v1/cohorts/coh-api-crit/pairs",
+                    json={
+                        "pairs": [
+                            {
+                                "pair_id": "p-api-crit-1",
+                                "case_id": "c-api-crit-1",
+                                "split": "EVAL",
+                                "split_group": "g-api-crit-1",
+                                "branch_order": "WITHOUT_FIRST",
+                                "inputs_equivalent": True,
+                                "with_advice_correct": False,
+                                "without_advice_correct": True,
+                                "critical_regression": True,
+                            }
+                        ]
+                    },
+                    headers=rev_h,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                client.post("/v1/cohorts/coh-api-crit/finalize", headers=rev_h).status_code,
+                202,
+            )
+
             # 2) POST /v1/pawl/experiments + trials?enqueue_check=true -> PAWL_CHECK
             self.assertEqual(
                 client.post(
@@ -1150,14 +1198,24 @@ class TestEvaluationWorker(unittest.TestCase):
             r_dp = client.post("/v1/jobs/drift-probe", headers=rev_h)
             self.assertEqual(r_dp.status_code, 202)
 
-            # Drain all 3 jobs via EvaluationWorker
-            self.assertEqual(self.worker.run_until_idle(max_jobs=10), 3)
+            # Drain all 4 jobs via EvaluationWorker
+            self.assertEqual(self.worker.run_until_idle(max_jobs=10), 4)
 
-            # Verify API reads back COMPLETED cohort, persisted PAWL certificate, and QUARANTINED rule
+            # Verify API reads back COMPLETED cohorts, persisted PAWL certificate, and QUARANTINED rule
             r_coh = client.get("/v1/cohorts/coh-api", headers=rev_h)
             self.assertEqual(r_coh.status_code, 200)
             self.assertEqual(r_coh.json()["status"], "COMPLETED")
             self.assertEqual(r_coh.json()["summary"]["recommendation"], "RECOMMEND_PROMOTE")
+
+            r_coh_crit = client.get("/v1/cohorts/coh-api-crit", headers=rev_h)
+            self.assertEqual(r_coh_crit.status_code, 200)
+            self.assertEqual(r_coh_crit.json()["status"], "COMPLETED")
+            self.assertEqual(r_coh_crit.json()["summary"]["recommendation"], "BLOCKED_REGRESSION")
+
+            # Ruling 7: memvm_shadow_regressions_total is emitted ONCE by routes_v1.py (never double-counted by worker)
+            r_metrics = client.get("/metrics")
+            self.assertEqual(r_metrics.status_code, 200)
+            self.assertIn("memvm_shadow_regressions_total 1\n", r_metrics.text)
 
             r_certs = client.get("/v1/pawl/certificates/RULE/r-api:v1", headers=rev_h)
             self.assertEqual(r_certs.status_code, 200)
@@ -1198,6 +1256,173 @@ class TestEvaluationWorker(unittest.TestCase):
         assert rejected is not None
         self.assertEqual(rejected.status, JobStatus.REJECTED)
         self.assertIn("TypeError", rejected.last_error or "")
+
+    # ------------------------------------------------------------------
+    # 14. Regression: auto_retire_active=True MUST only quarantine ACTIVE rules
+    # ------------------------------------------------------------------
+
+    def test_pawl_check_auto_retire_active_guards_non_active_and_missing_rules(self) -> None:
+        self._publish_source("src-guard", threshold_minor=5000)
+
+        # 14a) SHADOW rule with CERTIFIED_RETIRE under auto_retire_active=True stays SHADOW
+        shadow_digest = self._compile_rule("r-shadow-only", version=1, source_id="src-guard")
+        self._register_retire_experiment(
+            "exp-shadow-retire",
+            subject_kind="RULE",
+            subject_id="r-shadow-only:v1",
+            digest=shadow_digest,
+            n_trials=40,
+        )
+
+        # 14b) Already-QUARANTINED rule stays QUARANTINED with no extra transition and auto_quarantine_requested=False
+        quar_digest = self._compile_rule("r-already-quar", version=1, source_id="src-guard")
+        self.lifecycle.transition_rule(
+            tenant_id="acme",
+            rule_id="r-already-quar",
+            version=1,
+            transition_id="tx-pre-quar",
+            req=TransitionRequest(
+                expected_state=RuleState.SHADOW,
+                target_state=RuleState.QUARANTINED,
+                review_id="rev-pre-quar",
+                reason="manual quarantine",
+            ),
+            reviewer_id="rev-1",
+        )
+        self._register_retire_experiment(
+            "exp-quar-retire",
+            subject_kind="RULE",
+            subject_id="r-already-quar:v1",
+            digest=quar_digest,
+            n_trials=40,
+        )
+
+        # 14c) Missing rule version persists certificate and reports auto_quarantine_requested=False
+        self._register_retire_experiment(
+            "exp-missing-rule",
+            subject_kind="RULE",
+            subject_id="r-does-not-exist:v9",
+            digest="sha256:" + "f" * 64,
+            n_trials=40,
+        )
+
+        retire_worker = EvaluationWorker(
+            repo=self.repo,
+            clock=self.clock,
+            metrics=self.metrics,
+            lease_seconds=30,
+            auto_retire_active=True,
+        )
+        j_shadow = self.repo.enqueue_job(
+            "acme", JobType.PAWL_CHECK.value, {"experiment_id": "exp-shadow-retire"}, self.clock.now()
+        )
+        j_quar = self.repo.enqueue_job(
+            "acme", JobType.PAWL_CHECK.value, {"experiment_id": "exp-quar-retire"}, self.clock.now()
+        )
+        j_missing = self.repo.enqueue_job(
+            "acme", JobType.PAWL_CHECK.value, {"experiment_id": "exp-missing-rule"}, self.clock.now()
+        )
+        self.assertEqual(retire_worker.run_until_idle(max_jobs=10), 3)
+
+        # SHADOW rule untouched, certificate persisted, auto_quarantine_requested=False
+        done_shadow = self.repo.get_job("acme", j_shadow.job_id)
+        assert done_shadow is not None
+        self.assertEqual(done_shadow.status, JobStatus.COMPLETED)
+        assert done_shadow.result is not None
+        self.assertEqual(done_shadow.result["decision"], PawlDecision.CERTIFIED_RETIRE.value)
+        self.assertFalse(done_shadow.result["auto_quarantine_requested"])
+        shadow_rule = self.repo.get_rule_version("acme", "r-shadow-only", 1)
+        assert shadow_rule is not None
+        self.assertEqual(shadow_rule.state, RuleState.SHADOW)
+        self.assertEqual(self.repo.list_rule_transitions("acme", "r-shadow-only", 1), [])
+        self.assertEqual(len(self.repo.list_pawl_certificates("acme", "RULE", "r-shadow-only:v1")), 1)
+
+        # Already-QUARANTINED rule gets cert without duplicate transition
+        done_quar = self.repo.get_job("acme", j_quar.job_id)
+        assert done_quar is not None
+        self.assertEqual(done_quar.status, JobStatus.COMPLETED)
+        assert done_quar.result is not None
+        self.assertEqual(done_quar.result["decision"], PawlDecision.CERTIFIED_RETIRE.value)
+        self.assertFalse(done_quar.result["auto_quarantine_requested"])
+        self.assertEqual(len(self.repo.list_rule_transitions("acme", "r-already-quar", 1)), 1)
+        self.assertEqual(len(self.repo.list_pawl_certificates("acme", "RULE", "r-already-quar:v1")), 1)
+
+        # Missing rule gets cert with auto_quarantine_requested=False
+        done_missing = self.repo.get_job("acme", j_missing.job_id)
+        assert done_missing is not None
+        self.assertEqual(done_missing.status, JobStatus.COMPLETED)
+        assert done_missing.result is not None
+        self.assertEqual(done_missing.result["decision"], PawlDecision.CERTIFIED_RETIRE.value)
+        self.assertFalse(done_missing.result["auto_quarantine_requested"])
+        self.assertEqual(
+            len(self.repo.list_pawl_certificates("acme", "RULE", "r-does-not-exist:v9")), 1
+        )
+
+    # ------------------------------------------------------------------
+    # 15. Regression: EVAL_COHORT rejects non-SEALED cohorts (FROZEN, COMPLETED)
+    # ------------------------------------------------------------------
+
+    def test_eval_cohort_rejects_non_sealed_cohorts(self) -> None:
+        self._publish_source("src-seal", threshold_minor=5000)
+        self._compile_rule("r-seal", version=1, source_id="src-seal")
+
+        # 15a) Directly enqueued job against a mutable FROZEN cohort -> immediate REJECTED
+        self._create_cohort("coh-frozen", rule_id="r-seal", candidate_version=1, source_id="src-seal", min_pairs=1)
+        self.repo.add_pairs(
+            "acme",
+            "coh-frozen",
+            [
+                PairRecordInput(
+                    pair_id="p-frz-1",
+                    case_id="c-frz-1",
+                    split="EVAL",
+                    split_group="g-frz-1",
+                    branch_order="WITH_FIRST",
+                    inputs_equivalent=True,
+                    with_advice_correct=True,
+                    without_advice_correct=False,
+                )
+            ],
+            self.clock.now(),
+        )
+        j_frozen = self.repo.enqueue_job(
+            "acme", JobType.EVAL_COHORT.value, {"cohort_id": "coh-frozen"}, self.clock.now()
+        )
+        self.assertTrue(self.worker.run_once())
+
+        frozen_done = self.repo.get_job("acme", j_frozen.job_id)
+        assert frozen_done is not None
+        self.assertEqual(frozen_done.status, JobStatus.REJECTED)
+        self.assertEqual(frozen_done.attempts, 1)
+        self.assertIn("COHORT_NOT_SEALED", frozen_done.last_error or "")
+        coh_frozen = self.repo.get_cohort("acme", "coh-frozen")
+        assert coh_frozen is not None
+        self.assertEqual(coh_frozen["status"], CohortStatus.FROZEN.value)
+        self.assertIsNone(coh_frozen["summary"])
+
+        # 15b) Finalize and complete cohort normally, then enqueue a second EVAL_COHORT on COMPLETED cohort -> REJECTED
+        self.repo.finalize_cohort_atomic("acme", "coh-frozen", self.clock.now())
+        self.assertTrue(self.worker.run_once())
+        coh_completed = self.repo.get_cohort("acme", "coh-frozen")
+        assert coh_completed is not None
+        self.assertEqual(coh_completed["status"], CohortStatus.COMPLETED.value)
+        original_summary = coh_completed["summary"]
+        self.assertIsNotNone(original_summary)
+
+        j_completed = self.repo.enqueue_job(
+            "acme", JobType.EVAL_COHORT.value, {"cohort_id": "coh-frozen"}, self.clock.now()
+        )
+        self.assertTrue(self.worker.run_once())
+
+        completed_done = self.repo.get_job("acme", j_completed.job_id)
+        assert completed_done is not None
+        self.assertEqual(completed_done.status, JobStatus.REJECTED)
+        self.assertEqual(completed_done.attempts, 1)
+        self.assertIn("COHORT_NOT_SEALED", completed_done.last_error or "")
+        coh_after = self.repo.get_cohort("acme", "coh-frozen")
+        assert coh_after is not None
+        self.assertEqual(coh_after["status"], CohortStatus.COMPLETED.value)
+        self.assertEqual(coh_after["summary"], original_summary)
 
 
 if __name__ == "__main__":

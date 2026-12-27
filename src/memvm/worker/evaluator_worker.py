@@ -263,7 +263,6 @@ class EvaluationWorker:
             if committed:
                 if self.metrics is not None:
                     self.metrics.inc_worker_job(job_type_key, JobStatus.COMPLETED.value)
-                    self._record_active_shadow_regressions(job, job_type_key, result)
                 emit_structured_log(
                     "worker.job.completed",
                     job_id=job.job_id,
@@ -322,28 +321,6 @@ class EvaluationWorker:
                 error_type=error_type,
             )
 
-    def _record_active_shadow_regressions(
-        self,
-        job: WorkerJobRecord,
-        job_type_key: str,
-        result: dict[str, Any],
-    ) -> None:
-        if self.metrics is None or job_type_key != JobType.EVAL_COHORT.value:
-            return
-        summary = result.get("summary")
-        if not isinstance(summary, dict):
-            return
-        crit_count = summary.get("critical_regressions", 0)
-        if type(crit_count) is not int or crit_count <= 0:
-            return
-        rule_id = result.get("rule_id")
-        candidate_version = result.get("candidate_version")
-        if type(rule_id) is not str or type(candidate_version) is not int:
-            return
-        rule = self.repo.get_rule_version(job.tenant_id, rule_id, candidate_version)
-        if rule is not None and rule.state == RuleState.ACTIVE:
-            self.metrics.inc_shadow_regression(amount=crit_count)
-
     def _handle_eval_cohort(
         self, job: WorkerJobRecord
     ) -> tuple[dict[str, Any], JobEffectBatch]:
@@ -356,6 +333,11 @@ class EvaluationWorker:
         cohort = self.repo.get_cohort(job.tenant_id, cohort_id)
         if cohort is None:
             raise NotFoundError("COHORT_NOT_FOUND", f"Cohort {cohort_id!r} not found")
+        if cohort.get("status") != CohortStatus.SEALED.value:
+            raise ValidationError(
+                "COHORT_NOT_SEALED",
+                f"Cohort {cohort_id!r} must be SEALED before evaluation",
+            )
 
         rule_id = str(cohort["rule_id"])
         candidate_version = int(cohort["candidate_version"])
@@ -415,13 +397,15 @@ class EvaluationWorker:
             parsed = _parse_rule_subject_id(cert.subject_id)
             if parsed is not None:
                 rule_id, version = parsed
-                system_quarantine_rule = {
-                    "rule_id": rule_id,
-                    "version": version,
-                    "reviewer_id": _PAWL_SYSTEM_REVIEWER_ID,
-                    "reason": _PAWL_SYSTEM_QUARANTINE_REASON,
-                    "review_id": bound_identifier(f"system:pawl:{cert.certificate_id}", 128),
-                }
+                rule = self.repo.get_rule_version(job.tenant_id, rule_id, version)
+                if rule is not None and rule.state == RuleState.ACTIVE:
+                    system_quarantine_rule = {
+                        "rule_id": rule_id,
+                        "version": version,
+                        "reviewer_id": _PAWL_SYSTEM_REVIEWER_ID,
+                        "reason": _PAWL_SYSTEM_QUARANTINE_REASON,
+                        "review_id": bound_identifier(f"system:pawl:{cert.certificate_id}", 128),
+                    }
 
         result: dict[str, Any] = {
             "experiment_id": experiment_id,
