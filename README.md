@@ -77,21 +77,21 @@ Migrations (`001_initial.sql`, 13 physical tables) are packaged inside the wheel
 
 ```bash
 # Publish an authoritative policy source clause
-cat <<'EOF' > /tmp/ord7_v1.json
+cat <<'EOF' > /tmp/large_amount_v1.json
 {
   "revision": 1,
   "threshold_minor": 5000,
   "valid_until": "2027-01-10T00:00:00Z",
-  "metadata": {"currency": "USD", "clause_ref": "ord-7"}
+  "metadata": {"currency": "USD", "clause_ref": "large-amount"}
 }
 EOF
-memvm --db /tmp/memvm.db source put /tmp/ord7_v1.json \
-  --source-id ord-7 --tenant acme --subject pub-alice --json
+memvm --db /tmp/memvm.db source put /tmp/large_amount_v1.json \
+  --source-id large-amount --tenant acme --subject pub-alice --json
 
 # Compile a clause-bound SHADOW rule version
 cat <<'EOF' > /tmp/refund_rule_v1.json
 {
-  "source_id": "ord-7",
+  "source_id": "large-amount",
   "source_revision": 1,
   "tool": "refund.reserve",
   "currency": "USD",
@@ -156,15 +156,15 @@ memvm --db /tmp/memvm.db watchdog audit trials.jsonl \
 memvm watchdog simulate --runs 120 --trials 150 --alpha 0.05 --seed 7 --json
 
 # Score fixed-cohort paired evaluation records via the fenced worker (paired_difference = +0.08)
-cat <<'EOF' > /tmp/cohort_ord7.json
+cat <<'EOF' > /tmp/cohort_large_amount.json
 {
-  "cohort_id": "coh-ord7-sample",
+  "cohort_id": "coh-large-amount-sample",
   "rule_id": "refund-high",
   "candidate_version": 1,
   "use_case": "refund review",
   "model_revision": "pilot-v1",
   "tool_set": ["refund.reserve"],
-  "source_id": "ord-7",
+  "source_id": "large-amount",
   "source_revision": 1,
   "target_population": "usd-refunds",
   "sample_count": 100,
@@ -172,7 +172,7 @@ cat <<'EOF' > /tmp/cohort_ord7.json
   "min_pairs": 20
 }
 EOF
-memvm --db /tmp/memvm.db eval run /tmp/cohort_ord7.json examples/paired_cohort_sample.jsonl \
+memvm --db /tmp/memvm.db eval run /tmp/cohort_large_amount.json examples/paired_cohort_sample.jsonl \
   --tenant acme --json
 ```
 

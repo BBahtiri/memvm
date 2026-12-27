@@ -51,7 +51,7 @@ jobs:
           schema = json.loads(Path("contracts/shared-event-v1.schema.json").read_text(encoding="utf-8"))
           jsonschema.Draft202012Validator.check_schema(schema)
           validator = jsonschema.Draft202012Validator(
-              schema, format_checker=jsonschema.FormatChecker()
+              schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
           )
           scenario = json.loads(Path("examples/canonical_ord7_drift.json").read_text(encoding="utf-8"))
           validator.validate(scenario["event_envelope"])

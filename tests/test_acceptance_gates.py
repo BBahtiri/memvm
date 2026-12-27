@@ -256,14 +256,14 @@ def _validate_event_against_json_schema(
     if not isinstance(event_dict["data"], dict):
         raise TypeError("data must be a JSON object")
 
-    # When jsonschema is installed (always in CI), also run Draft202012Validator + FormatChecker
+    # When jsonschema is installed (always in CI), also run Draft202012Validator + FORMAT_CHECKER
     try:
         import jsonschema  # type: ignore[import-not-found]
     except ImportError:
         return
     jsonschema.Draft202012Validator.check_schema(schema)
     validator = jsonschema.Draft202012Validator(
-        schema, format_checker=jsonschema.FormatChecker()
+        schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
     )
     validator.validate(event_dict)
 
@@ -2473,6 +2473,15 @@ class TestAcceptanceGates(unittest.TestCase):
             # 2. Validate examples/canonical_ord7_drift.json + embedded v1 event + live replay
             raw_scenario = json.loads(CANONICAL_DRIFT_FIXTURE_PATH.read_text(encoding="utf-8"))
             scenario = CanonicalDriftScenario.model_validate(raw_scenario)
+            self.assertEqual(scenario.sources_initial[0].source_id, "large-amount")
+            self.assertEqual(scenario.source_drift_update.source_id, "large-amount")
+            self.assertEqual(scenario.rules_initial[0].input.source_id, "large-amount")
+            self.assertEqual(scenario.rule_after_drift.input.source_id, "large-amount")
+            self.assertEqual(raw_scenario["event_envelope"]["data"]["order_id"], "ord-7")
+            self.assertEqual(
+                raw_scenario["event_envelope"]["data"]["source_refs"],
+                ["large-amount@rev2"],
+            )
             event_schema = json.loads(EVENT_SCHEMA_PATH.read_text(encoding="utf-8"))
             _validate_event_against_json_schema(raw_scenario["event_envelope"], event_schema)
             EventEnvelope.model_validate(raw_scenario["event_envelope"])

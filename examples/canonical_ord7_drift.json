@@ -1,19 +1,19 @@
 {
   "scenario_id": "canonical-ord7-drift-v1",
-  "description": "Canonical ord-7 refund threshold drift (5000 -> 8000 USD minor units) demonstrating atomic quarantine of superseded rule v1, unaffected live sibling survival, rev 2 recompilation/promotion, and closed v1 event emission.",
+  "description": "Canonical case-9 / ord-7 large-amount refund threshold drift (5000 -> 8000 USD minor units) demonstrating atomic quarantine of superseded rule v1, unaffected live sibling survival, rev 2 recompilation/promotion, and closed v1 event emission.",
   "reference_now": "2026-12-26T12:00:00Z",
   "tenant_id": "acme",
   "case_id": "case-9",
   "sources_initial": [
     {
-      "source_id": "ord-7",
+      "source_id": "large-amount",
       "request": {
         "revision": 1,
         "threshold_minor": 5000,
         "valid_until": "2027-01-10T00:00:00Z",
         "metadata": {
           "currency": "USD",
-          "clause_ref": "ord-7",
+          "clause_ref": "large-amount",
           "policy_id": "refund-policy-v1",
           "jurisdiction": "US",
           "owner": "risk-ops",
@@ -39,14 +39,14 @@
     }
   ],
   "source_drift_update": {
-    "source_id": "ord-7",
+    "source_id": "large-amount",
     "request": {
       "revision": 2,
       "threshold_minor": 8000,
       "valid_until": "2027-01-10T00:00:00Z",
       "metadata": {
         "currency": "USD",
-        "clause_ref": "ord-7",
+        "clause_ref": "large-amount",
         "policy_id": "refund-policy-v2",
         "jurisdiction": "US",
         "owner": "risk-ops",
@@ -59,7 +59,7 @@
       "rule_id": "refund-high",
       "version": 1,
       "input": {
-        "source_id": "ord-7",
+        "source_id": "large-amount",
         "source_revision": 1,
         "tool": "refund.reserve",
         "currency": "USD",
@@ -86,7 +86,7 @@
     "rule_id": "refund-high",
     "version": 2,
     "input": {
-      "source_id": "ord-7",
+      "source_id": "large-amount",
       "source_revision": 2,
       "tool": "refund.reserve",
       "currency": "USD",
@@ -235,8 +235,9 @@
       "tool": "refund.reserve",
       "workflow": "refunds",
       "case_id": "case-9",
+      "order_id": "ord-7",
       "source_refs": [
-        "ord-7@rev2"
+        "large-amount@rev2"
       ],
       "currency": "USD",
       "amount_minor": 7000,
