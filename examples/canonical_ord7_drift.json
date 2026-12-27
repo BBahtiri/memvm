@@ -1,0 +1,250 @@
+{
+  "scenario_id": "canonical-ord7-drift-v1",
+  "description": "Canonical ord-7 refund threshold drift (5000 -> 8000 USD minor units) demonstrating atomic quarantine of superseded rule v1, unaffected live sibling survival, rev 2 recompilation/promotion, and closed v1 event emission.",
+  "reference_now": "2026-12-26T12:00:00Z",
+  "tenant_id": "acme",
+  "case_id": "case-9",
+  "sources_initial": [
+    {
+      "source_id": "ord-7",
+      "request": {
+        "revision": 1,
+        "threshold_minor": 5000,
+        "valid_until": "2027-01-10T00:00:00Z",
+        "metadata": {
+          "currency": "USD",
+          "clause_ref": "ord-7",
+          "policy_id": "refund-policy-v1",
+          "jurisdiction": "US",
+          "owner": "risk-ops",
+          "description": "Flag refunds at or above 50.00 USD for human review"
+        }
+      }
+    },
+    {
+      "source_id": "ord-9-sibling",
+      "request": {
+        "revision": 1,
+        "threshold_minor": 2000,
+        "valid_until": "2027-01-10T00:00:00Z",
+        "metadata": {
+          "currency": "USD",
+          "clause_ref": "ord-9",
+          "policy_id": "shipping-policy-v1",
+          "jurisdiction": "US",
+          "owner": "fulfillment-ops",
+          "description": "Flag expedited shipping adjustments at or above 20.00 USD"
+        }
+      }
+    }
+  ],
+  "source_drift_update": {
+    "source_id": "ord-7",
+    "request": {
+      "revision": 2,
+      "threshold_minor": 8000,
+      "valid_until": "2027-01-10T00:00:00Z",
+      "metadata": {
+        "currency": "USD",
+        "clause_ref": "ord-7",
+        "policy_id": "refund-policy-v2",
+        "jurisdiction": "US",
+        "owner": "risk-ops",
+        "description": "Updated policy clause raising refund review threshold to 80.00 USD"
+      }
+    }
+  },
+  "rules_initial": [
+    {
+      "rule_id": "refund-high",
+      "version": 1,
+      "input": {
+        "source_id": "ord-7",
+        "source_revision": 1,
+        "tool": "refund.reserve",
+        "currency": "USD",
+        "operator": "GTE",
+        "action": "SUGGEST_REVIEW",
+        "scope_path": "base/tool:refund.reserve"
+      }
+    },
+    {
+      "rule_id": "shipping-high",
+      "version": 1,
+      "input": {
+        "source_id": "ord-9-sibling",
+        "source_revision": 1,
+        "tool": "shipping.approve",
+        "currency": "USD",
+        "operator": "GTE",
+        "action": "SUGGEST_REVIEW",
+        "scope_path": "base/tool:shipping.approve"
+      }
+    }
+  ],
+  "rule_after_drift": {
+    "rule_id": "refund-high",
+    "version": 2,
+    "input": {
+      "source_id": "ord-7",
+      "source_revision": 2,
+      "tool": "refund.reserve",
+      "currency": "USD",
+      "operator": "GTE",
+      "action": "SUGGEST_REVIEW",
+      "scope_path": "base/tool:refund.reserve"
+    }
+  },
+  "boundary_vectors": [
+    {
+      "name": "rev1_below_boundary_4999",
+      "phase": "rev1_active",
+      "rule_id": "refund-high",
+      "tool": "refund.reserve",
+      "currency": "USD",
+      "amount_minor": 4999,
+      "scope_path": "base/tool:refund.reserve",
+      "expected_decision": "NO_ADVICE",
+      "expected_reason": "BELOW",
+      "expected_rule_version": 1,
+      "expected_source_revision": 1,
+      "expected_threshold_minor": 5000
+    },
+    {
+      "name": "rev1_exact_boundary_5000",
+      "phase": "rev1_active",
+      "rule_id": "refund-high",
+      "tool": "refund.reserve",
+      "currency": "USD",
+      "amount_minor": 5000,
+      "scope_path": "base/tool:refund.reserve",
+      "expected_decision": "SUGGEST_REVIEW",
+      "expected_reason": "MATCH",
+      "expected_rule_version": 1,
+      "expected_source_revision": 1,
+      "expected_threshold_minor": 5000
+    },
+    {
+      "name": "rev1_case9_amount_7000_matches",
+      "phase": "rev1_active",
+      "rule_id": "refund-high",
+      "tool": "refund.reserve",
+      "currency": "USD",
+      "amount_minor": 7000,
+      "scope_path": "base/tool:refund.reserve",
+      "expected_decision": "SUGGEST_REVIEW",
+      "expected_reason": "MATCH",
+      "expected_rule_version": 1,
+      "expected_source_revision": 1,
+      "expected_threshold_minor": 5000
+    },
+    {
+      "name": "rev1_sibling_active_2500_matches",
+      "phase": "rev1_active",
+      "rule_id": "shipping-high",
+      "tool": "shipping.approve",
+      "currency": "USD",
+      "amount_minor": 2500,
+      "scope_path": "base/tool:shipping.approve",
+      "expected_decision": "SUGGEST_REVIEW",
+      "expected_reason": "MATCH",
+      "expected_rule_version": 1,
+      "expected_source_revision": 1,
+      "expected_threshold_minor": 2000
+    },
+    {
+      "name": "after_drift_quarantined_direct_no_active",
+      "phase": "after_rev2_drift",
+      "rule_id": "refund-high",
+      "tool": "refund.reserve",
+      "currency": "USD",
+      "amount_minor": 7000,
+      "scope_path": "base/tool:refund.reserve",
+      "expected_decision": "NO_ADVICE",
+      "expected_reason": "NO_ACTIVE"
+    },
+    {
+      "name": "after_drift_sibling_unaffected_2500_matches",
+      "phase": "after_rev2_drift",
+      "rule_id": "shipping-high",
+      "tool": "shipping.approve",
+      "currency": "USD",
+      "amount_minor": 2500,
+      "scope_path": "base/tool:shipping.approve",
+      "expected_decision": "SUGGEST_REVIEW",
+      "expected_reason": "MATCH",
+      "expected_rule_version": 1,
+      "expected_source_revision": 1,
+      "expected_threshold_minor": 2000
+    },
+    {
+      "name": "rev2_case9_amount_7000_below",
+      "phase": "rev2_active",
+      "rule_id": "refund-high",
+      "tool": "refund.reserve",
+      "currency": "USD",
+      "amount_minor": 7000,
+      "scope_path": "base/tool:refund.reserve",
+      "expected_decision": "NO_ADVICE",
+      "expected_reason": "BELOW",
+      "expected_rule_version": 2,
+      "expected_source_revision": 2,
+      "expected_threshold_minor": 8000
+    },
+    {
+      "name": "rev2_below_boundary_7999",
+      "phase": "rev2_active",
+      "rule_id": "refund-high",
+      "tool": "refund.reserve",
+      "currency": "USD",
+      "amount_minor": 7999,
+      "scope_path": "base/tool:refund.reserve",
+      "expected_decision": "NO_ADVICE",
+      "expected_reason": "BELOW",
+      "expected_rule_version": 2,
+      "expected_source_revision": 2,
+      "expected_threshold_minor": 8000
+    },
+    {
+      "name": "rev2_exact_boundary_8000_matches",
+      "phase": "rev2_active",
+      "rule_id": "refund-high",
+      "tool": "refund.reserve",
+      "currency": "USD",
+      "amount_minor": 8000,
+      "scope_path": "base/tool:refund.reserve",
+      "expected_decision": "SUGGEST_REVIEW",
+      "expected_reason": "MATCH",
+      "expected_rule_version": 2,
+      "expected_source_revision": 2,
+      "expected_threshold_minor": 8000
+    }
+  ],
+  "event_envelope": {
+    "v": 1,
+    "tenant_id": "acme",
+    "producer": "case_adapter",
+    "stream_id": "case-9",
+    "seq": 1,
+    "event_id": "ev-case-9-ord-7-001",
+    "run_id": "run-case-9",
+    "occurred_at": "2026-12-26T12:00:00Z",
+    "type": "tool.observed",
+    "trace_id": "trace-case-9-001",
+    "data": {
+      "tool": "refund.reserve",
+      "workflow": "refunds",
+      "case_id": "case-9",
+      "source_refs": [
+        "ord-7@rev2"
+      ],
+      "currency": "USD",
+      "amount_minor": 7000,
+      "result_status": "NO_ADVICE_BELOW",
+      "independent_success": true,
+      "used_compiled_rule": true,
+      "cost_minor": 15,
+      "latency_ms": 3
+    }
+  }
+}

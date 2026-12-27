@@ -1,0 +1,171 @@
+name: MemVM CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+
+jobs:
+  unit-and-wheel:
+    name: Unit Tests, Lint, Schema Validation & Wheel Smoke Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package with dev extras
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -e ".[dev]"
+
+      - name: Record Python and linked SQLite versions
+        run: |
+          python3 -c "import sys, sqlite3; print('Python:', sys.version); print('SQLite:', sqlite3.sqlite_version)"
+
+      - name: Lint with ruff
+        run: ruff check src tests
+
+      - name: Run stdlib unittest suite
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Run pytest suite
+        run: pytest -v
+
+      - name: Run scoped warm-evaluation latency benchmark
+        run: PYTHONPATH=src:. python3 -m tests.test_benchmark_latency
+
+      - name: Validate shared-event-v1 JSON Schema (Draft 2020-12) and canonical example
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import jsonschema
+
+          schema = json.loads(Path("contracts/shared-event-v1.schema.json").read_text(encoding="utf-8"))
+          jsonschema.Draft202012Validator.check_schema(schema)
+          validator = jsonschema.Draft202012Validator(
+              schema, format_checker=jsonschema.FormatChecker()
+          )
+          scenario = json.loads(Path("examples/canonical_ord7_drift.json").read_text(encoding="utf-8"))
+          validator.validate(scenario["event_envelope"])
+          print("shared-event-v1.schema.json + canonical_ord7_drift.json event_envelope OK")
+          PY
+
+      - name: Build wheel and run clean out-of-checkout migration smoke check
+        run: |
+          rm -rf dist /tmp/memvm-wheel-smoke
+          python3 -m pip wheel --no-deps . -w dist
+          WHEEL_PATH="$(ls -1 "$(pwd)"/dist/memvm-*.whl | head -n 1)"
+          python3 -m venv /tmp/memvm-wheel-smoke
+          /tmp/memvm-wheel-smoke/bin/pip install --upgrade pip
+          /tmp/memvm-wheel-smoke/bin/pip install "$WHEEL_PATH"
+          /tmp/memvm-wheel-smoke/bin/memvm --help >/dev/null
+          (
+            cd /tmp
+            /tmp/memvm-wheel-smoke/bin/python - <<'PY'
+          import sqlite3
+          from pathlib import Path
+          import memvm
+          from memvm.storage.sqlite import SQLiteRepository
+
+          pkg_path = Path(memvm.__file__).resolve()
+          assert "/tmp/memvm-wheel-smoke/" in str(pkg_path), f"Imported outside clean venv: {pkg_path}"
+
+          smoke_db = Path("/tmp/memvm-wheel-smoke/smoke.db")
+          repo = SQLiteRepository(smoke_db)
+          try:
+              repo.apply_migrations()
+          finally:
+              repo.close()
+
+          expected_tables = {
+              "source_pointers",
+              "source_revisions",
+              "rule_versions",
+              "rule_transitions",
+              "event_inbox",
+              "security_rejections",
+              "eval_cohorts",
+              "mem_pairs",
+              "pawl_experiments",
+              "pawl_trials",
+              "pawl_certificates",
+              "raw_traces",
+              "worker_jobs",
+          }
+          expected_partial_indexes = {
+              "uq_rule_versions_single_active",
+              "idx_rule_versions_source_live",
+              "idx_rule_versions_parent",
+              "idx_rule_versions_routing",
+          }
+
+          conn = sqlite3.connect(str(smoke_db))
+          try:
+              tables = {
+                  row[0]
+                  for row in conn.execute(
+                      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                  ).fetchall()
+              }
+              indexes = {
+                  row[0]
+                  for row in conn.execute(
+                      "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
+                  ).fetchall()
+              }
+          finally:
+              conn.close()
+
+          assert tables == expected_tables, f"Expected 13 tables {expected_tables}, got {tables}"
+          missing_idx = expected_partial_indexes - indexes
+          assert not missing_idx, f"Missing partial indexes on rule_versions: {missing_idx}"
+          print(f"Wheel smoke check OK: {len(tables)} tables & {len(expected_partial_indexes)} partial indexes verified from {pkg_path}")
+          PY
+          )
+
+  postgres-17-concurrency:
+    name: PostgreSQL 17 Adapter & Two-Connection Concurrency Barrier Suite
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: memvm
+          POSTGRES_PASSWORD: memvm
+          POSTGRES_DB: memvm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U memvm -d memvm_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package with postgres and dev extras
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -e ".[postgres,dev]"
+
+      - name: Run PostgresRepository unit contract tests with psycopg installed
+        run: PYTHONPATH=src python3 -m unittest tests/test_storage_postgres.py -v
+
+      - name: Run PostgreSQL 17 two-connection barrier concurrency suite
+        env:
+          MEMVM_TEST_POSTGRES_DSN: postgresql://memvm:memvm@localhost:5432/memvm_test
+        run: PYTHONPATH=src python3 -m unittest tests/test_postgres_integration.py -v
