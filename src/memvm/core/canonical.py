@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
@@ -23,12 +23,14 @@ def normalize_utc(dt: datetime | str) -> datetime:
     elif isinstance(dt, datetime):
         parsed = dt
     else:
-        raise ValueError(f"Expected datetime or RFC3339 string, got {type(dt).__name__}")
+        raise ValueError(  # noqa: TRY004 - intentional ValueError for Pydantic BeforeValidator
+            f"Expected datetime or RFC3339 string, got {type(dt).__name__}"
+        )
 
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError("Timestamp must be timezone-aware (include 'Z' or UTC offset)")
 
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 def format_utc(dt: datetime | str) -> str:
@@ -127,10 +129,10 @@ def typed_value_key(value: Any) -> tuple[str, Any]:
 
 
 __all__ = [
-    "normalize_utc",
-    "format_utc",
-    "format_sqlite_utc",
     "canonical_json",
+    "format_sqlite_utc",
+    "format_utc",
+    "normalize_utc",
     "sha256_digest",
     "typed_value_key",
 ]

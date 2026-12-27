@@ -76,10 +76,10 @@ class UnauthorizedError(_FixedStatusError):
 
 
 __all__ = [
-    "MemVMError",
-    "ValidationError",
     "ConflictError",
     "ForbiddenError",
+    "MemVMError",
     "NotFoundError",
     "UnauthorizedError",
+    "ValidationError",
 ]

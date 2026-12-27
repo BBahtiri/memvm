@@ -1,6 +1,6 @@
 import math
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 from pydantic import ValidationError as PydanticValidationError
 
@@ -45,7 +45,6 @@ from memvm.core.models import (
     PawlExperimentRecord,
     PawlTrialInput,
     PreconditionClause,
-    PreconditionOperator,
     RawTraceRecord,
     RetrievalMode,
     RuleAction,
@@ -71,7 +70,7 @@ class TestCoreModels(unittest.TestCase):
             canonical_json({"x": math.nan})
 
         t0 = normalize_utc("2026-12-26T12:00:00Z")
-        t1 = datetime(2026, 12, 26, 12, 0, 0, 500000, tzinfo=timezone.utc)
+        t1 = datetime(2026, 12, 26, 12, 0, 0, 500000, tzinfo=UTC)
         self.assertEqual(format_utc(t0), "2026-12-26T12:00:00Z")
         self.assertEqual(format_utc(t1), "2026-12-26T12:00:00.500000Z")
         # Fixed 6-digit SQLite text preserves chronological order
@@ -81,9 +80,8 @@ class TestCoreModels(unittest.TestCase):
     def test_canonical_additional_edge_cases(self):
         # Non-finite floats rejected recursively (including nested inside lists)
         for bad in (math.nan, math.inf, -math.inf):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    canonical_json({"nested": [1, {"v": bad}]})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                canonical_json({"nested": [1, {"v": bad}]})
 
         # Offset conversion to UTC and naive datetime rejection
         plus_two = datetime(2026, 12, 26, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
@@ -135,35 +133,38 @@ class TestCoreModels(unittest.TestCase):
 
     def test_strict_64bit_integers_reject_bool_float_string_and_overflow(self):
         for bad in (True, False, 5000.0, 50.5, "5000", 2**63, -1):
-            with self.subTest(kind="threshold", bad=bad):
-                with self.assertRaises(PydanticValidationError):
-                    SourcePublishRequest.model_validate(
-                        {
-                            "revision": 1,
-                            "threshold_minor": bad,
-                            "valid_until": "2030-01-01T00:00:00Z",
-                        }
-                    )
+            with self.subTest(kind="threshold", bad=bad), self.assertRaises(
+                PydanticValidationError
+            ):
+                SourcePublishRequest.model_validate(
+                    {
+                        "revision": 1,
+                        "threshold_minor": bad,
+                        "valid_until": "2030-01-01T00:00:00Z",
+                    }
+                )
         for bad in (True, False, 7000.0, 70.5, "7000", 2**63, -(2**63) - 1):
-            with self.subTest(kind="amount", bad=bad):
-                with self.assertRaises(PydanticValidationError):
-                    EvaluationRequest.model_validate(
-                        {
-                            "tool": "refund.reserve",
-                            "currency": "USD",
-                            "amount_minor": bad,
-                        }
-                    )
+            with self.subTest(kind="amount", bad=bad), self.assertRaises(
+                PydanticValidationError
+            ):
+                EvaluationRequest.model_validate(
+                    {
+                        "tool": "refund.reserve",
+                        "currency": "USD",
+                        "amount_minor": bad,
+                    }
+                )
         for bad_rev in (True, 1.0, "1", 0, 2**63):
-            with self.subTest(kind="revision", bad=bad_rev):
-                with self.assertRaises(PydanticValidationError):
-                    SourcePublishRequest.model_validate(
-                        {
-                            "revision": bad_rev,
-                            "threshold_minor": 5000,
-                            "valid_until": "2030-01-01T00:00:00Z",
-                        }
-                    )
+            with self.subTest(kind="revision", bad=bad_rev), self.assertRaises(
+                PydanticValidationError
+            ):
+                SourcePublishRequest.model_validate(
+                    {
+                        "revision": bad_rev,
+                        "threshold_minor": 5000,
+                        "valid_until": "2030-01-01T00:00:00Z",
+                    }
+                )
 
         # Boundary signed 64-bit values succeed
         edge_eval_min = EvaluationRequest.model_validate(
@@ -183,9 +184,8 @@ class TestCoreModels(unittest.TestCase):
             '{"revision":1,"threshold_minor":"5000","valid_until":"2030-01-01T00:00:00Z"}',
             '{"revision":1,"threshold_minor":9223372036854775808,"valid_until":"2030-01-01T00:00:00Z"}',
         ):
-            with self.subTest(raw_json=raw_json):
-                with self.assertRaises(PydanticValidationError):
-                    SourcePublishRequest.model_validate_json(raw_json)
+            with self.subTest(raw_json=raw_json), self.assertRaises(PydanticValidationError):
+                SourcePublishRequest.model_validate_json(raw_json)
 
     def test_rule_input_rejects_all_six_invalid_cases_inside_assertion(self):
         base = {
@@ -218,9 +218,8 @@ class TestCoreModels(unittest.TestCase):
                 },
             ),
         ]:
-            with self.subTest(field=field):
-                with self.assertRaises(PydanticValidationError):
-                    RuleInput.model_validate({**base, **patch})
+            with self.subTest(field=field), self.assertRaises(PydanticValidationError):
+                RuleInput.model_validate({**base, **patch})
 
         # Additional checks: parent_version without parent_rule_id, >8 preconditions, shell/path injection
         with self.assertRaises(PydanticValidationError):
@@ -235,9 +234,8 @@ class TestCoreModels(unittest.TestCase):
                 }
             )
         for dangerous in ("$(whoami)", "`id`", "/etc/passwd", "../secret", "eval('1')"):
-            with self.subTest(dangerous=dangerous):
-                with self.assertRaises(PydanticValidationError):
-                    PreconditionClause(field="note", operator="EQ", value=dangerous)
+            with self.subTest(dangerous=dangerous), self.assertRaises(PydanticValidationError):
+                PreconditionClause(field="note", operator="EQ", value=dangerous)
 
     def test_typed_precondition_equality_distinguishes_bool_from_int_and_hashes_in_lists(self):
         self.assertNotEqual(typed_value_key(True), typed_value_key(1))
@@ -299,20 +297,19 @@ class TestCoreModels(unittest.TestCase):
             {"description": "a" * 257},
             {"owner": "ops; rm -rf /"},
         ):
-            with self.subTest(meta=bad_meta):
-                with self.assertRaises(PydanticValidationError):
-                    SourcePublishRequest.model_validate(
-                        {
-                            "revision": 1,
-                            "threshold_minor": 5000,
-                            "valid_until": "2030-01-01T00:00:00Z",
-                            "metadata": bad_meta,
-                        }
-                    )
+            with self.subTest(meta=bad_meta), self.assertRaises(PydanticValidationError):
+                SourcePublishRequest.model_validate(
+                    {
+                        "revision": 1,
+                        "threshold_minor": 5000,
+                        "valid_until": "2030-01-01T00:00:00Z",
+                        "metadata": bad_meta,
+                    }
+                )
 
     def test_pawl_models_and_strict_float_checks(self):
         digest = "sha256:" + "a" * 64
-        now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
 
         exp_req = PawlExperimentCreateRequest(
             experiment_id="exp-1",
@@ -406,8 +403,8 @@ class TestCoreModels(unittest.TestCase):
         self.assertIsNone(cert.tenant_id)
 
     def test_remaining_domain_models_and_enums_contract(self):
-        now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
-        valid_until = datetime(2030, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
+        valid_until = datetime(2030, 1, 1, 0, 0, 0, tzinfo=UTC)
         digest = "sha256:" + "b" * 64
 
         src = SourceRevisionRecord(
@@ -619,9 +616,8 @@ class TestCoreModels(unittest.TestCase):
                 "amount_minor": 100,
             },
         ]:
-            with self.subTest(bad_eval=bad_eval):
-                with self.assertRaises(PydanticValidationError):
-                    EvaluationRequest.model_validate(bad_eval)
+            with self.subTest(bad_eval=bad_eval), self.assertRaises(PydanticValidationError):
+                EvaluationRequest.model_validate(bad_eval)
 
         with self.assertRaises(PydanticValidationError):
             RuleInput.model_validate(
@@ -648,15 +644,14 @@ class TestCoreModels(unittest.TestCase):
             True,
             False,
         ):
-            with self.subTest(bad_ts=bad_ts):
-                with self.assertRaises(PydanticValidationError):
-                    SourcePublishRequest.model_validate(
-                        {
-                            "revision": 1,
-                            "threshold_minor": 5000,
-                            "valid_until": bad_ts,
-                        }
-                    )
+            with self.subTest(bad_ts=bad_ts), self.assertRaises(PydanticValidationError):
+                SourcePublishRequest.model_validate(
+                    {
+                        "revision": 1,
+                        "threshold_minor": 5000,
+                        "valid_until": bad_ts,
+                    }
+                )
 
         schema = SourcePublishRequest.model_json_schema()
         self.assertEqual(
