@@ -63,11 +63,12 @@ class TestPostgresConcurrencyIntegration(unittest.TestCase):
         revision: int,
         threshold_minor: int = 5000,
         actor: str = "pub-1",
+        valid_until: datetime | None = None,
     ) -> Any:
         req = SourcePublishRequest(
             revision=revision,
             threshold_minor=threshold_minor,
-            valid_until=self.now + timedelta(days=365),
+            valid_until=valid_until or self.now + timedelta(days=365),
         )
         digest = sha256_digest(req.model_dump(mode="json"))
         return repo.publish_source_atomic(self.tenant_id, source_id, req, digest, actor, self.now)
