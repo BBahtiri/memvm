@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="434" viewBox="0 0 1000 434" role="img" aria-labelledby="name description">
+  <title id="name">How MemVM evaluates a proposed refund</title>
+  <desc id="description">A publisher supplies a policy clause and compiles a shadow rule. A separate reviewer activates it. The evaluator checks the active rule and the agent's proposed 70 dollar refund in a single snapshot, then returns a review suggestion to the host.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #14213b }
+    .lane { font-weight: 700; font-size: 19px; letter-spacing: 1.6px }
+    .title { font-weight: 700; font-size: 24px; letter-spacing: -0.5px }
+    .detail { fill: #394860; font-size: 21px }
+    .code { font: 19px ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace }
+    .blue { fill: #2452c4 }
+    .green { fill: #006c61 }
+    .step { fill: #fff; stroke-width: 1.7 }
+    .publish { stroke: #9db4ec }
+    .check { stroke: #8bcac1 }
+    .icon { stroke-width: 2.8; stroke-linecap: round; stroke-linejoin: round; fill: none }
+    .flow { stroke-width: 3; fill: none; stroke-linejoin: round }
+  </style>
+  <defs>
+    <marker id="forward" refX="9" refY="5" markerWidth="5" markerHeight="5" viewBox="0 0 10 10" orient="auto">
+      <path d="M0 0L10 5 0 10Z" fill="#2452c4"/>
+    </marker>
+    <marker id="return" refX="9" refY="5" markerWidth="5" markerHeight="5" viewBox="0 0 10 10" orient="auto">
+      <path d="M0 0L10 5 0 10Z" fill="#007668"/>
+    </marker>
+  </defs>
+
+  <rect width="1000" height="211" rx="18" fill="#eff3ff"/>
+  <rect y="223" width="1000" height="211" rx="18" fill="#eaf7f4"/>
+  <text class="lane blue" x="30" y="42">RULE LIFECYCLE</text>
+  <text class="lane green" x="30" y="268">TOOL EVALUATION</text>
+
+  <g class="flow" stroke="#2452c4" marker-end="url(#forward)">
+    <path d="M301 119H359"/>
+    <path d="M638 119H696"/>
+    <path d="M836 175V208Q836 217 826 217H510Q500 217 500 227V284"/>
+  </g>
+  <g class="flow" stroke="#007668" marker-end="url(#return)">
+    <path d="M301 342H359"/>
+    <path d="M638 342H696"/>
+  </g>
+
+  <g transform="translate(28 65)">
+    <rect class="step publish" width="272" height="109" rx="10"/>
+    <path class="icon" stroke="#2452c4" d="M24 24h18l10 10v23H24z M41 24v11h10 M31 41h13m-13 8h9"/>
+    <text class="title" x="66" y="49">Policy clause</text>
+    <text class="detail" x="22" y="86">Review at $50 or more</text>
+  </g>
+  <g transform="translate(364 65)">
+    <rect class="step publish" width="272" height="109" rx="10"/>
+    <path class="icon" stroke="#2452c4" d="M20 33l17-9 17 9-17 9z M20 41l17 9 17-9 M20 49l17 9 17-9"/>
+    <text class="title" x="66" y="49">Compiler</text>
+    <text class="detail" x="22" y="86">Creates v1 in SHADOW</text>
+  </g>
+  <g transform="translate(700 65)">
+    <rect class="step publish" width="272" height="109" rx="10"/>
+    <path class="icon" stroke="#2452c4" d="M37 23l15 6v10q0 12-15 20-15-8-15-20V29z M30 40l5 5 10-11"/>
+    <text class="title" x="66" y="49">Reviewer</text>
+    <text class="detail" x="22" y="86">Approves v1 for use</text>
+  </g>
+  <text class="code blue" x="521" y="258">ACTIVE</text>
+
+  <g transform="translate(28 288)">
+    <rect class="step check" width="272" height="109" rx="10"/>
+    <path class="icon" stroke="#007668" d="M21 27h33v28H21z M27 35l6 6-6 6m10 0h9"/>
+    <text class="title" x="66" y="49">Agent runtime</text>
+    <text class="code" x="22" y="86">refund.reserve  $70</text>
+  </g>
+  <g transform="translate(364 288)">
+    <rect class="step check" width="272" height="109" rx="10"/>
+    <path class="icon" stroke="#007668" d="M20 30h6m8 0h20M20 41h22m8 0h4M20 52h10m8 0h16"/>
+    <g class="icon" stroke="#007668">
+      <circle cx="30" cy="30" r="4"/><circle cx="46" cy="41" r="4"/><circle cx="34" cy="52" r="4"/>
+    </g>
+    <text class="title" x="66" y="49">Evaluator</text>
+    <text class="detail" x="22" y="86">Valid rule, $70 ≥ $50</text>
+  </g>
+  <g transform="translate(700 288)">
+    <rect class="step check" width="272" height="109" rx="10"/>
+    <path class="icon" stroke="#007668" d="M21 27h32v24H35L24 59v-8h-3z M30 38h14m-14 6h8"/>
+    <text class="title" x="66" y="49">Host receives</text>
+    <text class="code green" x="22" y="86">SUGGEST_REVIEW</text>
+  </g>
+</svg>

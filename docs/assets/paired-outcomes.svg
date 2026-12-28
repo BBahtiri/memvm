@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="334" viewBox="0 0 1000 334" role="img" aria-labelledby="name description">
+  <title id="name">Outcomes for 100 paired examples</title>
+  <desc id="description">Of the 76 cases correct without advice, 70 stayed correct and 6 became incorrect. Of the 24 incorrect cases, 14 became correct and 10 stayed incorrect. With advice, 84 cases were correct.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #14213b }
+    .label { font-weight: 700; font-size: 19px; letter-spacing: 1.6px; fill: #495e7d }
+    .value { font-weight: 700; font-size: 24px }
+    .flow { font-weight: 600; font-size: 20px; text-anchor: middle }
+  </style>
+  <rect width="1000" height="334" rx="18" fill="#f6f8fc"/>
+  <text class="label" x="30" y="40">WITHOUT ADVICE</text>
+  <text class="label" x="970" y="40" text-anchor="end">WITH ADVICE</text>
+
+  <!-- Each case occupies two vertical units at both ends of a band. -->
+  <path d="M238 63H762V203H238Z" fill="#d9e6ff"/>
+  <path d="M238 265H762V285H238Z" fill="#dce1ea"/>
+  <path d="M238 203C470 203 530 253 762 253V265C530 265 470 215 238 215Z" fill="#d06e40"/>
+  <path d="M238 237C470 237 530 203 762 203V231C530 231 470 265 238 265Z" fill="#45b7a3"/>
+  <rect x="226" y="63" width="12" height="152" fill="#3263c4"/>
+  <rect x="226" y="237" width="12" height="48" fill="#7887a1"/>
+  <rect x="762" y="63" width="12" height="168" fill="#3263c4"/>
+  <rect x="762" y="253" width="12" height="32" fill="#7887a1"/>
+  <text class="value" x="202" y="146" text-anchor="end">76 correct</text>
+  <text class="value" x="202" y="268" text-anchor="end">24 incorrect</text>
+  <text class="value" x="798" y="154">84 correct</text>
+  <text class="value" x="798" y="276">16 incorrect</text>
+  <text class="flow" x="500" y="130">70 correct in both</text>
+  <text class="flow" x="338" y="184" style="fill:#913a16">6 harmed</text>
+  <path d="M338 191V209" stroke="#913a16" stroke-width="2"/>
+  <text class="flow" x="665" y="184" style="fill:#005f53">14 helped</text>
+  <path d="M665 191V213" stroke="#005f53" stroke-width="2"/>
+  <text class="flow" x="500" y="315">10 incorrect in both</text>
+</svg>

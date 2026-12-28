@@ -1,250 +1,185 @@
-# MemVM
+<h3 align="center">
+  <img src="docs/assets/memvm.svg" width="270" alt="MemVM"><br>
+  Versioned rules for AI agents
+</h3>
 
-**Executable, drift-aware, and anytime-valid experience compiler and advisory rule engine for AI agents.**
+<p align="center">
+  <a href="https://github.com/BBahtiri/memvm/actions/workflows/ci.yml"><img src="https://github.com/BBahtiri/memvm/actions/workflows/ci.yml/badge.svg?branch=main" alt="MemVM CI"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.12+"></a>
+  <a href="docs/superpowers/specs/2026-12-26-memvm-design.md"><img src="https://img.shields.io/badge/Docs-System%20design-5945BD" alt="System design"></a>
+  <a href="contracts/memvm-openapi-v0.1.json"><img src="https://img.shields.io/badge/API-OpenAPI%203.1-007668" alt="OpenAPI 3.1"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-435169" alt="Apache 2.0 license"></a>
+</p>
 
-MemVM replaces lossy, passive text memory with **clause-bound, strictly typed advisory rules** (`SUGGEST_REVIEW` / `NO_ADVICE`), **atomic drift invalidation**, **dual-control governance**, **lossless structured raw-trace archival**, and a separately verified **PAWL anytime-valid confidence-sequence watchdog**.
+<p align="center">
+  <a href="#run-the-refund-demo">
+    <img src="docs/assets/refund-demo.gif" width="704" alt="Local demo of a $70 refund. MemVM suggests review at $50, returns NO_ACTIVE during the policy change, then BELOW at $80. A second run tests exactly $80.">
+  </a>
+</p>
 
-It ships as a **100% standalone** Apache-2.0 Python 3.12+ package with zero required external service dependencies (no Epoch, ContraScope, or message broker required), supporting both:
-- **Standalone HTTP Service (`/v1`):** OpenAPI 3.1.1 FastAPI service over SQLite 3.45+ or PostgreSQL 17 (`FOR UPDATE`, `SKIP LOCKED`, `REPEATABLE READ READ ONLY`), HS256 JWT + RBAC authentication, closed v1 event intake with 1:1 schema-to-runtime allowlist parity, digest-verified/HMAC-signed `ConstraintPackage` exports, and an atomically fenced leased background worker.
-- **Local-First Developer Tooling:** Zero-daemon SQLite 3.45+ CLI (`memvm`) and real-lifecycle MCP 2025-11-25 JSON-RPC 2.0 stdio server for compiling local clauses, searching lossless episodic traces, and auditing local agent skills (e.g. `.claude/skills/`, OpenClaw skills) with PAWL.
+**MemVM** checks a proposed tool call against an approved rule and tells the
+host whether to request human review. Each rule points to the exact policy
+revision it came from. The evaluator runs without a model call.
 
----
+Suppose an agent is about to reserve a **\$70 refund**. The review threshold
+rises from **\$50** to **\$80**. Which rule applies while the replacement
+is waiting for approval?
 
-## Architecture
+* **When the policy changes**, MemVM publishes the new revision and quarantines
+  the rules that depend on the old one in a single transaction. Unrelated rules
+  stay active.
+* **When the agent asks for advice**, MemVM returns a decision and a reason.
+  A lookup by rule ID reports `NO_ACTIVE` until a reviewer approves the
+  replacement. The same request then returns `BELOW`.
 
-MemVM uses a hexagonal layered design separating a pure domain core from pluggable storage and transport adapters:
+<p align="center">
+  <a href="docs/assets/rule-flow.svg">
+    <img src="docs/assets/rule-flow.svg" width="100%" alt="A publisher compiles a policy clause into a shadow rule. A separate reviewer activates it. The evaluator combines the active rule and an agent's proposed refund, then returns advice to the host.">
+  </a>
+</p>
 
-```text
-memvm/
-├── contracts/
-│   ├── memvm-openapi-v0.1.json          # OpenAPI 3.1.1 contract (full dict-equal to app.openapi())
-│   └── shared-event-v1.schema.json      # Closed JSON Schema Draft 2020-12 v1 event contract
-├── examples/
-│   ├── canonical_ord7_drift.json        # Canonical ord-7 5000 -> 8000 threshold drift scenario
-│   └── paired_cohort_sample.jsonl       # 100-pair fixed cohort fixture (paired_difference = +0.08)
-├── src/memvm/
-│   ├── core/                            # Strict 64-bit int models, canonical JSON, compiler, scope,
-│   │                                    # lifecycle, read-only evaluator, guard export, v1 events
-│   ├── evaluation/                      # Fixed-cohort mem_pairs, WSR Thm 2 & Howard CS,
-│   │                                    # contiguous-prefix PAWL watchdog, binomial null alarm
-│   ├── traces/                          # Lossless raw episodic trace store & cost/accuracy telemetry
-│   ├── storage/                         # StorageRepository protocol, SQLite 3.45+ & PostgreSQL 17
-│   │   └── migrations/{sqlite,postgres}/001_initial.sql  # 13 physical tables (wheel package data)
-│   ├── auth/                            # Constant-time HS256 JWT verifier, RBAC & opt-in local auth
-│   ├── observability/                   # Safe-label Prometheus metrics, OTel spans & JSON logs
-│   ├── api/                             # FastAPI application factory & complete 19-route surface
-│   ├── worker/                          # Fenced leased background worker (30s lease, 10-try park)
-│   ├── mcp/                             # MCP 2025-11-25 JSON-RPC 2.0 stdio server
-│   └── cli/                             # Click CLI (`memvm`)
-└── tests/                               # unittest + pytest suite, acceptance gates & benchmark
-```
+The host decides whether to execute the tool. **`NO_ADVICE` never grants
+permission to call a tool.**
 
-### Core Safety & Statistical Invariants
+## Contents
 
-- **No generated code execution:** `RuleInput` uses `extra="forbid"`, finite operator allowlist (`GTE`, `GT`, `LTE`, `LT`, `EQ`), action strictly `"SUGGEST_REVIEW"`, and bounded typed preconditions (`True != 1`). Scripts, expressions, URLs, shell metacharacters, and filesystem paths are rejected with `422` and audited without echoing raw values.
-- **Field-level strict signed 64-bit integers:** Monetary amounts, thresholds, revisions, versions, and sequence numbers reject JSON booleans, floats (`5000.0`, `50.5`), numeric strings (`"5000"`), and out-of-range integers (`±2^63`) with HTTP `422` and zero database mutation.
-- **Zero stale advice across full inheritance chains & strict shadowing:** `POST /v1/evaluations` executes strictly read-only in a single database snapshot with no runtime cache, validating both the rule and its full explicit `(parent_rule_id, parent_version)` ancestor chain. Effective expiry is `min(valid_until)` across the rule and all ancestors (emitted on both `EvaluationResponse.source_valid_until` and `ConstraintPackage.valid_until`), returning `NO_ADVICE / STALE` (or `409 STALE_SOURCE` on export) immediately when any ancestor is non-`ACTIVE`, superseded, or expired (`now >= effective_valid_until`, exact to the microsecond). Scoped matching uses whole-segment tuples (`pay != payroll`), never falls back to a coarser parent on `STALE` or `PRECONDITION_UNMET`, and retains shadow suppression for previously-activated (`was_activated = TRUE`) quarantined workflow overrides until replaced or explicitly `RETIRED`.
-- **Fixed-cohort case independence & size discipline:** `mem_pairs` enforces unique `(tenant_id, cohort_id, case_id)` (`409 DUPLICATE_CASE_ID`), `CohortCreateRequest` enforces `min_pairs <= sample_count`, and cohort finalization/scoring requires submitted `EVAL`/`HOLDOUT` cases to equal the declared `sample_count` (`409 COHORT_SAMPLE_COUNT_MISMATCH`), preventing duplicate-case inflation or early stopping while still marking cohorts with excluded pairs below `min_pairs` as `UNDERPOWERED_SHADOW`.
-- **Dual-control governance & tenant isolation:** Enforces single `ACTIVE` version per `(tenant_id, rule_id)`, strict author != reviewer separation, cross-tenant `404`/`NO_ACTIVE` non-disclosure, recursive nested secret filtering (`422 DISALLOWED_DATA_FIELD`), and rollback-surviving sanitized `security_rejections` records.
-- **PAWL diagnostic-first rollout:** Server-registered `pawl_experiments` pin mode (`PAIRED` vs `IPW_WITHHOLDING`), `q_min`, `scale_bound`, `alpha`, and authorization on both arms. Contiguous `assignment_seq` resolved-prefix filtration prevents outcome-dependent delay bias, empty intersections return `PROBATION / EMPTY_INTERSECTION`, and enforcement defaults to diagnostic-only (`enforce_pawl_retirement_gate=False`, `auto_retire_active=False`).
-- **Safe metric cardinality:** Prometheus metric registration forbids `tenant_id`, `order_id`, and `operation_id` labels.
+- [Install](#install)
+- [Run the refund demo](#run-the-refund-demo)
+- [How rules work](#how-rules-work)
+- [Connect an agent](#connect-an-agent)
+- [Measure the effect of advice](#measure-the-effect-of-advice)
+- [Development](#development)
+- [License](#license)
 
----
+## Install
 
-## Installation
-
-Requires **Python 3.12+** and **SQLite 3.45+** (bundled with modern Python 3.12 builds).
-
-```bash
-# Core package (local SQLite CLI, MCP stdio server, FastAPI /v1 HTTP service, worker)
-pip install -e .
-
-# With PostgreSQL 17 adapter and development/test tools
-pip install -e ".[postgres,dev]"
-
-# Optional DuckDB extra
-pip install -e ".[duckdb]"
-```
-
-Core runtime dependencies are strictly limited to `fastapi`, `pydantic>=2.10`, `uvicorn`, `click`, `opentelemetry-api`, and the Python standard library.
-
----
-
-## Quickstart
-
-### 1. Local CLI Workflow (SQLite)
-
-Migrations (`001_initial.sql`, 13 physical tables) are packaged inside the wheel and applied automatically when opening a SQLite or PostgreSQL database.
+Use **Python 3.12+** with **SQLite 3.45+**. The local demo runs without
+API keys or external services.
 
 ```bash
-# Publish an authoritative policy source clause
-cat <<'EOF' > /tmp/large_amount_v1.json
-{
-  "revision": 1,
-  "threshold_minor": 5000,
-  "valid_until": "2027-01-10T00:00:00Z",
-  "metadata": {"currency": "USD", "clause_ref": "large-amount"}
-}
-EOF
-memvm --db /tmp/memvm.db source put /tmp/large_amount_v1.json \
-  --source-id large-amount --tenant acme --subject pub-alice --json
+git clone https://github.com/BBahtiri/memvm.git
+cd memvm
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+```
 
-# Compile a clause-bound SHADOW rule version
-cat <<'EOF' > /tmp/refund_rule_v1.json
+In Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`.
+For PostgreSQL 17 support, run `python -m pip install -e ".[postgres]"`.
+
+## Run the refund demo
+
+```bash
+python examples/refund_demo.py
+```
+
+The [demo](examples/refund_demo.py) uses the [refund fixture](examples/canonical_ord7_drift.json),
+its fixed clock, and an in-memory SQLite database. It evaluates the same
+request by rule ID three times.
+
+| Current policy | Rule state | Decision | Reason |
+| --- | --- | --- | --- |
+| Review at $50 or more | v1 active | `SUGGEST_REVIEW` | `MATCH` |
+| Review at $80 or more | v1 quarantined | `NO_ADVICE` | `NO_ACTIVE` |
+| Review at $80 or more | v2 active | `NO_ADVICE` | `BELOW` |
+
+Try `python examples/refund_demo.py --cents 8000`. The last row changes to
+`SUGGEST_REVIEW / MATCH` because the rule includes the boundary.
+
+To create a persistent database and try your own requests, follow the
+[CLI walkthrough](docs/reference.md#local-cli).
+
+## How rules work
+
+1. **Publish a source.** Supply a structured policy clause with a
+   revision, a threshold in integer minor units, and an expiration time.
+2. **Compile and review.** The [compiler](src/memvm/core/compiler.py) binds a
+   rule to that revision, tool, currency, scope, and comparison operator. New
+   versions start in `SHADOW`. A reviewer other than the author can activate
+   the rule. Only one version can be active per tenant and rule.
+3. **Evaluate.** The [evaluator](src/memvm/core/evaluator.py) reads one database
+   snapshot. It checks applicability and freshness, including explicit parent
+   rules, before comparing the amount with the threshold.
+4. **Record the outcome.** Evaluation is read-only. The host can separately
+   submit a [tool event](contracts/shared-event-v1.schema.json) to `POST /v1/events`
+   for deduplication and trace search.
+
+## Connect an agent
+
+Call `POST /v1/evaluations` as a host before invoking the tool. For a USD
+refund, `7000` means 7,000 cents.
+
+```json
 {
-  "source_id": "large-amount",
-  "source_revision": 1,
+  "rule_id": "refund-high",
   "tool": "refund.reserve",
   "currency": "USD",
-  "operator": "GTE",
-  "action": "SUGGEST_REVIEW",
+  "amount_minor": 7000,
   "scope_path": "base/tool:refund.reserve"
 }
-EOF
-memvm --db /tmp/memvm.db rule compile /tmp/refund_rule_v1.json \
-  --rule-id refund-high --version 1 --tenant acme --subject pub-alice --json
-
-# Dual-control promotion (reviewer must differ from author pub-alice)
-memvm --db /tmp/memvm.db rule transition refund-high 1 \
-  --transition-id tx-promote-1 --expected SHADOW --target ACTIVE \
-  --review-id rev-001 --tenant acme --reviewer rev-bob --json
-
-# Evaluate directly or by scope (strict integer minor units: 7000 = $70.00)
-memvm --db /tmp/memvm.db rule eval \
-  --tenant acme --tool refund.reserve --currency USD \
-  --amount-minor 7000 --scope-path base/tool:refund.reserve --json
-
-# Export a digest-verified (and optionally HMAC-signed) ConstraintPackage for Epoch
-memvm --db /tmp/memvm.db rule export-guard refund-high 1 \
-  --tenant acme --signing-key "$MEMVM_GUARD_SIGNING_KEY" --json
 ```
 
-### 2. MCP 2025-11-25 Stdio Server
+Supply `rule_id` for a direct lookup. Omit it to select the most specific
+matching scope. During the gap in the demo, scoped lookup returns
+`NO_ADVICE / STALE`. A previously active, quarantined override blocks fallback
+to a broader rule.
 
-Bind `tenant_id` and `subject` strictly at subprocess startup (never accepted from model tool arguments):
+| Interface | Use it for | Guide |
+| --- | --- | --- |
+| CLI | Publish, review, evaluate, and export rules locally | [Local CLI](docs/reference.md#local-cli) |
+| MCP over stdio | Give a client read-only tools for advice, sources, traces, and watchdog status | [MCP tools](docs/reference.md#mcp-tools) |
+| HTTP | Share rules across hosts with tenant and role checks | [Service and worker](docs/reference.md#http-service-and-worker) · [Routes](docs/reference.md#http-routes) |
+
+MemVM runs independently of Epoch and ContraScope. A host that uses Epoch
+can [export an active rule](docs/reference.md#export-a-constraint-package)
+as a `TIGHTEN_ONLY` constraint package.
+
+## Measure the effect of advice
+
+A **paired evaluation** compares outcomes for the same case with and without
+advice. Reproduce the calculation on the [100 pre-scored example pairs](examples/paired_cohort_sample.jsonl).
 
 ```bash
-memvm --db /tmp/memvm.db mcp --tenant acme --subject claude-host
+python - <<'PY'
+from pathlib import Path
+from memvm.core import PairRecordInput
+from memvm.evaluation.pairs import score_cohort
+
+rows = Path("examples/paired_cohort_sample.jsonl").read_text().splitlines()
+pairs = [PairRecordInput.model_validate_json(row) for row in rows]
+score = score_cohort(pairs, expected_sample_count=100)
+print(score["helped"], score["harmed"], score["paired_difference"])
+PY
 ```
 
-Exposes 4 strict (`additionalProperties: false`) tools over newline-delimited JSON-RPC 2.0 (`stdout` clean JSON-RPC only; all logs to `stderr`):
-- `memvm.evaluate`
-- `memvm.trace_search`
-- `memvm.watchdog_status`
-- `memvm.source_get`
+<p align="center">
+  <a href="docs/assets/paired-outcomes.svg">
+    <img src="docs/assets/paired-outcomes.svg" width="100%" alt="Of 100 example cases, 70 were correct in both branches, 10 incorrect in both, 14 improved and 6 regressed. Correct totals were 76 without advice and 84 with advice.">
+  </a>
+</p>
 
-### 3. Enterprise FastAPI `/v1` Service & Fenced Worker
+The script prints `14 6 0.08`. Advice helps on 14 cases and hurts on 6,
+a net difference of 8 percentage points in this sample. The fixture illustrates
+the scoring method. It does not measure a deployed agent's performance.
 
-```bash
-# Run HTTP API with HS256 JWT verification (SQLite or PostgreSQL 17 DSN)
-export MEMVM_JWT_SECRET="replace-with-strong-secret"
-memvm --db "postgresql://memvm:memvm@localhost:5432/memvm" serve \
-  --host 0.0.0.0 --port 8000 \
-  --jwt-issuer memvm-auth --jwt-audience memvm-api
+For ongoing evaluation, the [PAWL watchdog](src/memvm/evaluation/pawl.py)
+updates confidence bounds as outcomes arrive. It processes trials in assignment
+order and pauses at unresolved gaps. By default, its recommendations leave
+rule state unchanged. See [evaluation and monitoring](docs/reference.md#evaluation-and-monitoring).
 
-# Run the atomically fenced leased background worker (EVAL_COHORT, PAWL_CHECK, DRIFT_PROBE)
-memvm --db "postgresql://memvm:memvm@localhost:5432/memvm" worker --lease-seconds 30
-```
-
-### 4. PAWL Anytime-Valid Watchdog & Simulation
+## Development
 
 ```bash
-# Audit a local skill non-destructively (writes .memvm/status.json and .memvm/retirements/)
-memvm --db /tmp/memvm.db watchdog audit trials.jsonl \
-  --skill-id refund-helper --skills-dir ~/.claude/skills --tenant acme --json
-
-# Run deterministic WSR Empirical-Bernstein null falsification alarm & generous-grader study
-memvm watchdog simulate --runs 120 --trials 150 --alpha 0.05 --seed 7 --json
-
-# Score fixed-cohort paired evaluation records via the fenced worker (paired_difference = +0.08)
-cat <<'EOF' > /tmp/cohort_large_amount.json
-{
-  "cohort_id": "coh-large-amount-sample",
-  "rule_id": "refund-high",
-  "candidate_version": 1,
-  "use_case": "refund review",
-  "model_revision": "pilot-v1",
-  "tool_set": ["refund.reserve"],
-  "source_id": "large-amount",
-  "source_revision": 1,
-  "target_population": "usd-refunds",
-  "sample_count": 100,
-  "decision_threshold": 0.05,
-  "min_pairs": 20
-}
-EOF
-memvm --db /tmp/memvm.db eval run /tmp/cohort_large_amount.json examples/paired_cohort_sample.jsonl \
-  --tenant acme --json
-```
-
----
-
-## HTTP API Reference (19 Routes)
-
-The committed OpenAPI 3.1.1 schema in [`contracts/memvm-openapi-v0.1.json`](contracts/memvm-openapi-v0.1.json) is verified for full dictionary equality against the live FastAPI application.
-
-| Method & Path | Allowed Roles | Description |
-|---|---|---|
-| `PUT /v1/sources/{source_id}` | `publisher` | Publish authoritative clause revision & atomically quarantine superseded rules/children |
-| `GET /v1/sources/{source_id}` | `publisher`, `reviewer`, `host`, `auditor` | Read current source pointer & latest revision |
-| `PUT /v1/rules/{rule_id}/versions/{version}` | `publisher` | Atomically compile immutable `SHADOW` rule version |
-| `GET /v1/rules/{rule_id}/versions/{version}` | `publisher`, `reviewer`, `host`, `auditor` | Read compiled rule, applicability header, state & transitions |
-| `PUT /v1/rules/{rule_id}/versions/{version}/transitions/{transition_id}` | `reviewer` | Apply dual-control state transition atomically |
-| `POST /v1/evaluations` | `host` | Strictly read-only single-snapshot rule evaluation (no cache) |
-| `POST /v1/events` | `event_producer` | Deduplicated closed v1 event intake & deterministic trace projection |
-| `GET /v1/rules/{rule_id}/versions/{version}/constraint-package` | `host`, `reviewer`, `auditor` | Export reviewed `ACTIVE` rule as a `TIGHTEN_ONLY` `ConstraintPackage` |
-| `POST /v1/cohorts` | `reviewer` | Create frozen evaluation cohort |
-| `POST /v1/cohorts/{cohort_id}/pairs` | `reviewer` | Append `mem_pairs` records to an unsealed (`FROZEN`) cohort |
-| `POST /v1/cohorts/{cohort_id}/finalize` | `reviewer` | Atomically seal cohort (`SEALED`) and enqueue `EVAL_COHORT` job |
-| `GET /v1/cohorts/{cohort_id}` | `reviewer`, `auditor` | Read cohort status and scored summary |
-| `POST /v1/pawl/experiments` | `reviewer` | Register trusted PAWL experiment contract (`PAIRED` or `IPW_WITHHOLDING`) |
-| `POST /v1/pawl/experiments/{experiment_id}/trials` | `reviewer` | Record PAWL pre-action assignment and/or outcome bound to registered experiment |
-| `GET /v1/pawl/certificates/{subject_kind}/{subject_id}` | `host`, `reviewer`, `auditor` | Read PAWL diagnostic/certification history |
-| `POST /v1/jobs/drift-probe` | `reviewer` | Enqueue `DRIFT_PROBE` expiry quarantine sweep |
-| `GET /v1/security/rejections` | `auditor` | List sanitized rollback-surviving rejection audit records for caller's tenant |
-| `GET /healthz` | *(unauthenticated)* | Liveness probe |
-| `GET /metrics` | *(unauthenticated)* | Prometheus 0.0.4 safe-label metrics |
-
----
-
-## Acceptance Gate Matrix
-
-All seven release gates from the design specification are enforced in [`tests/test_acceptance_gates.py`](tests/test_acceptance_gates.py), [`tests/test_benchmark_latency.py`](tests/test_benchmark_latency.py), and [`tests/test_postgres_integration.py`](tests/test_postgres_integration.py):
-
-| Gate | Scope & Verification |
-|---|---|
-| **M-01** | Separate expiry fixture (`valid_until - 1µs -> MATCH`, `valid_until -> STALE`, `valid_until + 1µs -> STALE`, separate `401` exact `exp` check) and live drift fixture (`5000 -> 8000` atomic quarantine while activated sibling stays `ACTIVE`). |
-| **M-02** | Rejects second `ACTIVE` version (`409`), self-approval (`403`), unknown operator / executable fields / `action="EXECUTE"` (`422`), strict-int violations (`bool`, `5000.0`, `50.5`, `"5000"`, `±2^63` -> `422` with zero mutation), invalid transitions (`409`), and verifies rollback-surviving sanitized `security_rejections`. |
-| **P-01** | Full auth, RBAC, tenant, producer, foreign `/tenant:` scope, cross-tenant `404`/`NO_ACTIVE` non-disclosure, and nested mixed-case secret rejection (`422 DISALLOWED_DATA_FIELD`, zero persisted rows, zero secret echo in HTTP/logs). |
-| **P-02** | 4-step fenced worker lease timeline (`0s`, `30s` pre-reclaim denied with zero side effects, `31s` reclaim + stale A denied, `32s` duplicate completion -> single effect); out-of-order `seq=3,1,2` + `DUPLICATE` + `EVENT_KEY_COLLISION` + `SEQUENCE_CONFLICT`; deep SQLite `backup_to` / restore parity; live PostgreSQL 17 two-connection barrier concurrency suite in CI. |
-| **PAWL-01** | Exact WSR Theorem 2 & Howard CS reference vectors (`[0.6233, 1.0]`, empty intersection -> `PROBATION / EMPTY_INTERSECTION`, alternating `[-0.3811, 0.3930]`), 80-trial outcome-delay contiguous-prefix guard, authorized both-arm `IPW_WITHHOLDING` + `q_min` bounds, exact binomial 1% null falsification alarm (`<= 12/120` misses + 95% Wilson CIs), diagnostic default vs opt-in `409 CERTIFIED_RETIREMENT_OVERRIDE`. |
-| **SCOPE-01** | Four independent fixtures (`AMBIGUOUS_SCOPE`, expired workflow child `STALE` before & after `DRIFT_PROBE` cleanup until `RETIRED` while never-activated `SHADOW` never suppresses, `PRECONDITION_UNMET`, parent drift cascading to explicit child while sibling survives), whole-segment `pay != payroll`, and direct `rule_id` `SCOPE_MISMATCH`. |
-| **CONTRACT-01** | Full OpenAPI 3.1.1 dict equality, strict schema + Draft 2020-12 validation and live replay of `examples/canonical_ord7_drift.json`, 100-line validation of `examples/paired_cohort_sample.jsonl` (`paired_difference == 0.08`), HMAC-verified `ConstraintPackage`, real subprocess MCP stdio lifecycle, forbidden-label `/metrics` check, wheel-install migration smoke check, and warm evaluation `p95 < 25 ms` benchmark. |
-
----
-
-## Testing, Linting & Benchmarks
-
-```bash
-# Full stdlib unittest suite (zero external runner required)
-PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
-
-# Equivalent pytest execution
-pytest -v
-
-# Static lint check
+python -m pip install -e ".[dev]"
+python -m pytest -q
 ruff check src tests
-
-# Dedicated warm-evaluation latency benchmark (prints p50 / p95 / p99)
-PYTHONPATH=src:. python3 -m tests.test_benchmark_latency
-
-# Live PostgreSQL 17 two-connection barrier concurrency suite (mandatory in CI)
-MEMVM_TEST_POSTGRES_DSN="postgresql://memvm:memvm@localhost:5432/memvm_test" \
-  PYTHONPATH=src python3 -m unittest tests/test_postgres_integration.py -v
 ```
 
----
+See the [system design](docs/superpowers/specs/2026-12-26-memvm-design.md),
+[implementation map](docs/reference.md#implementation-map), and
+[acceptance tests](docs/reference.md#acceptance-tests) for storage, concurrency,
+API contracts, and the latency benchmark.
 
 ## License
 
-Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) for details.
+MemVM is licensed under the [Apache License 2.0](LICENSE).
