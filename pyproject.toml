@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,9 @@ name = "memvm"
 version = "0.1.1"
 description = "Executable, drift-aware, and anytime-valid experience compiler and advisory rule engine for AI agents"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Betim Bahtiri" }]
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
@@ -29,6 +31,10 @@ dev = [
 
 [project.scripts]
 memvm = "memvm.cli.main:cli"
+
+[project.urls]
+Source = "https://github.com/BBahtiri/memvm"
+Issues = "https://github.com/BBahtiri/memvm/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
