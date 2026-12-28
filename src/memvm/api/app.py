@@ -234,9 +234,11 @@ def create_app(
         guard_signing_key=guard_signing_key,
     )
 
+    from memvm import __version__
+
     app = FastAPI(
         title="MemVM API",
-        version="0.1.0",
+        version=__version__,
         description=(
             "Executable, drift-aware, and anytime-valid experience compiler and "
             "advisory rule engine."

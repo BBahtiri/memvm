@@ -1409,6 +1409,150 @@ class TestEvaluationAndPawl(unittest.TestCase):
             self.assertIn("memvm_certificate_id: pawl-retire-002", final_text)
             self.assertNotIn("pawl-retire-001", final_text)
 
+    def test_duplicate_case_id_and_sample_count_validation_prevent_evidence_inflation(self) -> None:
+        """P1 regression: duplicate case_id cannot inflate evidence and finalize enforces sample_count."""
+        from pydantic import ValidationError as PydanticValidationError
+
+        from memvm.core.models import CohortCreateRequest
+
+        # 1) Model validation rejects min_pairs > sample_count
+        with self.assertRaises(PydanticValidationError):
+            CohortCreateRequest(
+                cohort_id="coh-bad-bounds",
+                rule_id="refund-limit",
+                candidate_version=1,
+                use_case="refund review",
+                model_revision="gpt-test-1",
+                tool_set=["refund.reserve"],
+                source_id="policy-refund",
+                source_revision=1,
+                target_population="usd-orders",
+                sample_count=10,
+                decision_threshold=0.05,
+                min_pairs=20,
+            )
+
+        # 2) Direct score_cohort rejects 20 pairs sharing 1 distinct case_id
+        dup_pairs = [
+            _make_pair(
+                f"dup-{i}",
+                case_id="case-1",
+                split=PairSplit.EVAL,
+                split_group="grp-1",
+                with_advice_correct=True,
+                without_advice_correct=False,
+            )
+            for i in range(20)
+        ]
+        with self.assertRaises(ValidationError) as ctx_dup:
+            score_cohort(dup_pairs, decision_threshold=0.05, min_pairs=20)
+        self.assertEqual(ctx_dup.exception.code, "DUPLICATE_CASE_ID")
+
+        # 3) Direct score_cohort rejects mismatched expected_sample_count
+        twenty_distinct = [
+            _make_pair(
+                f"p-{i}",
+                case_id=f"case-{i}",
+                split=PairSplit.EVAL,
+                split_group=f"grp-{i}",
+                with_advice_correct=True,
+                without_advice_correct=False,
+            )
+            for i in range(20)
+        ]
+        with self.assertRaises(ValidationError) as ctx_size:
+            score_cohort(
+                twenty_distinct,
+                decision_threshold=0.05,
+                min_pairs=20,
+                expected_sample_count=100,
+            )
+        self.assertEqual(ctx_size.exception.code, "COHORT_SAMPLE_COUNT_MISMATCH")
+
+        # 4) Storage rejects duplicate case_id within batch and across batches (409 DUPLICATE_CASE_ID)
+        now = self.clock.now()
+        self.repo.create_cohort(
+            self.tenant_id,
+            {
+                "cohort_id": "coh-100",
+                "rule_id": "refund-limit",
+                "candidate_version": 1,
+                "use_case": "refund review",
+                "model_revision": "gpt-test-1",
+                "tool_set": ["refund.reserve"],
+                "source_id": "policy-refund",
+                "source_revision": 1,
+                "target_population": "usd-orders",
+                "sample_count": 100,
+                "decision_threshold": 0.05,
+                "min_pairs": 20,
+                "created_by": "rev-1",
+                "created_at": now,
+            },
+        )
+        with self.assertRaises(ConflictError) as ctx_batch_dup:
+            self.repo.add_pairs(self.tenant_id, "coh-100", dup_pairs, now)
+        self.assertEqual(ctx_batch_dup.exception.code, "DUPLICATE_CASE_ID")
+        self.assertEqual(len(self.repo.list_pairs(self.tenant_id, "coh-100")), 0)
+
+        self.repo.add_pairs(self.tenant_id, "coh-100", twenty_distinct, now)
+        with self.assertRaises(ConflictError) as ctx_cross_dup:
+            self.repo.add_pairs(
+                self.tenant_id,
+                "coh-100",
+                [_make_pair("p-dup-existing", case_id="case-0", split_group="grp-0")],
+                now,
+            )
+        self.assertEqual(ctx_cross_dup.exception.code, "DUPLICATE_CASE_ID")
+
+        # 5) finalize_cohort_atomic rejects sealing 20 submitted cases for sample_count=100
+        with self.assertRaises(ConflictError) as ctx_fin:
+            self.repo.finalize_cohort_atomic(self.tenant_id, "coh-100", now)
+        self.assertEqual(ctx_fin.exception.code, "COHORT_SAMPLE_COUNT_MISMATCH")
+        self.assertEqual(self.repo.get_cohort(self.tenant_id, "coh-100")["status"], "FROZEN")
+
+        # 6) Exact sample_count=5 (plus 1 TRAIN row) with 3 excluded -> seals cleanly and scores UNDERPOWERED_SHADOW
+        self.repo.create_cohort(
+            self.tenant_id,
+            {
+                "cohort_id": "coh-exact-5",
+                "rule_id": "refund-limit",
+                "candidate_version": 1,
+                "use_case": "refund review",
+                "model_revision": "gpt-test-1",
+                "tool_set": ["refund.reserve"],
+                "source_id": "policy-refund",
+                "source_revision": 1,
+                "target_population": "usd-orders",
+                "sample_count": 5,
+                "decision_threshold": 0.05,
+                "min_pairs": 4,
+                "created_by": "rev-1",
+                "created_at": now,
+            },
+        )
+        exact_pairs = [
+            _make_pair("tr-1", case_id="case-tr-1", split=PairSplit.TRAIN, split_group="grp-tr-1"),
+            _make_pair("ev-1", case_id="case-ev-1", split=PairSplit.EVAL, split_group="grp-ev-1", with_advice_correct=True, without_advice_correct=False),
+            _make_pair("ev-2", case_id="case-ev-2", split=PairSplit.EVAL, split_group="grp-ev-2", with_advice_correct=True, without_advice_correct=False),
+            _make_pair("ev-3", case_id="case-ev-3", split=PairSplit.EVAL, split_group="grp-ev-3", inputs_equivalent=False),
+            _make_pair("ev-4", case_id="case-ev-4", split=PairSplit.HOLDOUT, split_group="grp-ev-4", with_advice_correct=None),
+            _make_pair("ev-5", case_id="case-ev-5", split=PairSplit.HOLDOUT, split_group="grp-ev-5", without_advice_correct=None),
+        ]
+        self.repo.add_pairs(self.tenant_id, "coh-exact-5", exact_pairs, now)
+        job = self.repo.finalize_cohort_atomic(self.tenant_id, "coh-exact-5", now)
+        self.assertEqual(job.job_type.value, "EVAL_COHORT")
+        scored = score_cohort(
+            self.repo.list_pairs(self.tenant_id, "coh-exact-5"),
+            decision_threshold=0.05,
+            min_pairs=4,
+            expected_sample_count=5,
+        )
+        self.assertEqual(scored["distinct_cases"], 5)
+        self.assertEqual(scored["valid_pairs"], 2)
+        self.assertEqual(scored["excluded_pairs"], 3)
+        self.assertEqual(scored["recommendation"], "UNDERPOWERED_SHADOW")
+
 
 if __name__ == "__main__":
     unittest.main()

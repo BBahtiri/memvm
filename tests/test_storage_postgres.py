@@ -1469,10 +1469,11 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertIn("FROM eval_cohorts", conn_pairs.statements[0])
         self.assertIn("FOR UPDATE", conn_pairs.statements[0])
 
-        # finalize_cohort_atomic locks eval_cohorts FOR UPDATE, seals, and enqueues job
+        # finalize_cohort_atomic locks eval_cohorts FOR UPDATE, verifies sample_count, seals, and enqueues job
         conn_fin = RecordingConnection(
             responses=[
-                _QueuedResponse(rows=[{"status": "FROZEN"}]),
+                _QueuedResponse(rows=[{"status": "FROZEN", "sample_count": 1}]),
+                _QueuedResponse(rows=[{"cnt": 1}]),
                 _QueuedResponse(rowcount=1),
                 _QueuedResponse(rowcount=1),
             ]
@@ -1482,8 +1483,41 @@ class TestPostgresStorageContract(unittest.TestCase):
         )
         self.assertEqual(job.status, JobStatus.PENDING)
         self.assertIn("FOR UPDATE", conn_fin.statements[0])
-        self.assertIn("UPDATE eval_cohorts SET status = 'SEALED'", conn_fin.statements[1])
-        self.assertIn("INSERT INTO worker_jobs", conn_fin.statements[2])
+        self.assertIn("SELECT COUNT(*) AS cnt FROM mem_pairs", conn_fin.statements[1])
+        self.assertIn("UPDATE eval_cohorts SET status = 'SEALED'", conn_fin.statements[2])
+        self.assertIn("INSERT INTO worker_jobs", conn_fin.statements[3])
+
+        # finalize_cohort_atomic rejects under-filled cohorts with COHORT_SAMPLE_COUNT_MISMATCH
+        conn_mismatch = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"status": "FROZEN", "sample_count": 100}]),
+                _QueuedResponse(rows=[{"cnt": 20}]),
+            ]
+        )
+        with self.assertRaises(ConflictError) as ctx_mm:
+            PostgresRepository(connection_factory=lambda: conn_mismatch).finalize_cohort_atomic(
+                "acme", "coh-1", self.now
+            )
+        self.assertEqual(ctx_mm.exception.code, "COHORT_SAMPLE_COUNT_MISMATCH")
+
+        # add_pairs maps 23505 on uq_mem_pairs_cohort_case -> DUPLICATE_CASE_ID
+        conn_dup_case = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"status": "FROZEN"}]),
+                _QueuedResponse(
+                    error=_FakePGError(
+                        'duplicate key value violates unique constraint "uq_mem_pairs_cohort_case"',
+                        sqlstate="23505",
+                        constraint_name="uq_mem_pairs_cohort_case",
+                    )
+                ),
+            ]
+        )
+        with self.assertRaises(ConflictError) as ctx_dc:
+            PostgresRepository(connection_factory=lambda: conn_dup_case).add_pairs(
+                "acme", "coh-1", [pair], self.now
+            )
+        self.assertEqual(ctx_dc.exception.code, "DUPLICATE_CASE_ID")
 
     def test_all_remaining_read_write_methods_and_deserializers(self) -> None:
         sr_row = _make_source_rev_row(now=self.now)
@@ -1819,7 +1853,8 @@ class TestPostgresStorageContract(unittest.TestCase):
         # 2) finalize_cohort_atomic with use_db_clock_for_leases=True uses clock_timestamp() & RETURNING
         conn_fin = RecordingConnection(
             responses=[
-                _QueuedResponse(rows=[{"status": "FROZEN"}]),
+                _QueuedResponse(rows=[{"status": "FROZEN", "sample_count": 1}]),
+                _QueuedResponse(rows=[{"cnt": 1}]),
                 _QueuedResponse(rowcount=1),
                 _QueuedResponse(
                     rows=[{"available_at": db_ts, "created_at": db_ts, "updated_at": db_ts}]
@@ -1830,8 +1865,8 @@ class TestPostgresStorageContract(unittest.TestCase):
             connection_factory=lambda: conn_fin, use_db_clock_for_leases=True
         )
         fin_job = repo_fin.finalize_cohort_atomic("acme", "coh-dbclk", self.now)
-        self.assertIn("clock_timestamp()", conn_fin.statements[2])
-        self.assertIn("RETURNING available_at, created_at, updated_at", conn_fin.statements[2])
+        self.assertIn("clock_timestamp()", conn_fin.statements[3])
+        self.assertIn("RETURNING available_at, created_at, updated_at", conn_fin.statements[3])
         self.assertEqual(fin_job.available_at, db_ts)
         self.assertEqual(fin_job.created_at, db_ts)
         self.assertEqual(fin_job.updated_at, db_ts)
@@ -1839,7 +1874,8 @@ class TestPostgresStorageContract(unittest.TestCase):
         # 3) finalize_cohort_atomic with use_db_clock_for_leases=False binds explicit now_utc
         conn_fin_fake = RecordingConnection(
             responses=[
-                _QueuedResponse(rows=[{"status": "FROZEN"}]),
+                _QueuedResponse(rows=[{"status": "FROZEN", "sample_count": 1}]),
+                _QueuedResponse(rows=[{"cnt": 1}]),
                 _QueuedResponse(rowcount=1),
                 _QueuedResponse(rowcount=1),
             ]
@@ -1848,7 +1884,7 @@ class TestPostgresStorageContract(unittest.TestCase):
             connection_factory=lambda: conn_fin_fake, use_db_clock_for_leases=False
         )
         fin_fake = repo_fin_fake.finalize_cohort_atomic("acme", "coh-fakeclk", self.now)
-        self.assertNotIn("clock_timestamp()", conn_fin_fake.statements[2])
+        self.assertNotIn("clock_timestamp()", conn_fin_fake.statements[3])
         self.assertEqual(fin_fake.available_at, self.now)
 
     def test_fail_job_eval_cohort_marks_sealed_cohort_failed_and_fences_expired_lease(self) -> None:
@@ -2025,6 +2061,72 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertTrue(healthy_fresh.closed)
         self.assertTrue(pool_repo._pool.empty())
         pool_repo.close()
+
+    def test_snapshot_resolves_ancestor_chain_effective_valid_until_and_staleness(self) -> None:
+        exp_parent = self.now + timedelta(seconds=30)
+        exp_child = self.now + timedelta(hours=1)
+        child_row = {
+            **_make_rule_row(
+                rule_id="r-child",
+                version=1,
+                source_id="src-child",
+                state="ACTIVE",
+                was_activated=True,
+                scope_path="base/tool:refund.reserve/workflow:vip",
+                parent_rule_id="r-parent",
+                parent_version=1,
+                now=self.now,
+            ),
+            "current_revision": 1,
+            "sr_revision": 1,
+            "sr_threshold_minor": 3000,
+            "sr_valid_until": exp_child,
+            "sr_metadata_json": "{}",
+            "sr_payload_digest": "sha256:" + ("c" * 64),
+            "sr_created_by": "pub-1",
+            "sr_created_at": self.now,
+        }
+        ancestor_rows = [
+            {
+                "rule_id": "r-parent",
+                "version": 1,
+                "parent_rule_id": None,
+                "parent_version": None,
+                "state": "ACTIVE",
+                "source_revision": 1,
+                "current_revision": 1,
+                "sr_valid_until": exp_parent,
+                "depth": 1,
+            }
+        ]
+        conn_fresh = RecordingConnection(
+            responses=[
+                _QueuedResponse(),  # SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
+                _QueuedResponse(rows=[child_row]),
+                _QueuedResponse(rows=ancestor_rows),
+            ]
+        )
+        repo_fresh = PostgresRepository(connection_factory=lambda: conn_fresh)
+        snap = repo_fresh.get_active_rule_snapshot("acme", "r-child")
+        assert snap is not None
+        self.assertFalse(snap.ancestor_stale)
+        self.assertEqual(snap.effective_valid_until, exp_parent)
+        self.assertTrue(any("WITH RECURSIVE chain" in sql for sql in conn_fresh.statements))
+
+        # Inactive ancestor marks ancestor_stale=True inside the same REPEATABLE READ READ ONLY snapshot
+        retired_ancestor = [{**ancestor_rows[0], "state": "RETIRED"}]
+        conn_stale = RecordingConnection(
+            responses=[
+                _QueuedResponse(),  # SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
+                _QueuedResponse(rows=[child_row]),
+                _QueuedResponse(rows=retired_ancestor),
+            ]
+        )
+        repo_stale = PostgresRepository(connection_factory=lambda: conn_stale)
+        cands = repo_stale.list_routing_candidates_snapshot("acme", "refund.reserve", "USD")
+        self.assertEqual(len(cands), 1)
+        self.assertTrue(cands[0].ancestor_stale)
+        self.assertEqual(cands[0].effective_valid_until, exp_parent)
 
 
 if __name__ == "__main__":

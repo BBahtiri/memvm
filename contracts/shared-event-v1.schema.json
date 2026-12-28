@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://memvm.dev/contracts/shared-event-v1.schema.json",
   "title": "SharedEventV1",
-  "description": "Closed shared v1 event envelope contract for MemVM, Epoch, and ContraScope.",
+  "description": "Closed standalone v1 event envelope contract for MemVM with 1:1 producer-scoped event type allowlists (zero required external service dependencies).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -30,7 +30,14 @@
     "producer": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 128
+      "maxLength": 128,
+      "enum": [
+        "case_adapter",
+        "contrascope",
+        "epoch",
+        "host",
+        "memvm"
+      ]
     },
     "stream_id": {
       "type": "string",
@@ -72,5 +79,131 @@
     "data": {
       "type": "object"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "producer": {
+            "const": "case_adapter"
+          }
+        },
+        "required": [
+          "producer"
+        ]
+      },
+      "then": {
+        "properties": {
+          "type": {
+            "enum": [
+              "case.closed",
+              "case.decided",
+              "case.opened",
+              "tool.observed"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "producer": {
+            "const": "contrascope"
+          }
+        },
+        "required": [
+          "producer"
+        ]
+      },
+      "then": {
+        "properties": {
+          "type": {
+            "enum": [
+              "audit.completed",
+              "audit.flagged",
+              "counterfactual.evaluated",
+              "drift.detected"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "producer": {
+            "const": "epoch"
+          }
+        },
+        "required": [
+          "producer"
+        ]
+      },
+      "then": {
+        "properties": {
+          "type": {
+            "enum": [
+              "epoch.resolved",
+              "operation.aborted",
+              "operation.committed",
+              "operation.compensated",
+              "operation.conflict",
+              "operation.rejected",
+              "operation.reserved"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "producer": {
+            "const": "host"
+          }
+        },
+        "required": [
+          "producer"
+        ]
+      },
+      "then": {
+        "properties": {
+          "type": {
+            "enum": [
+              "case.decided",
+              "tool.observed"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "producer": {
+            "const": "memvm"
+          }
+        },
+        "required": [
+          "producer"
+        ]
+      },
+      "then": {
+        "properties": {
+          "type": {
+            "enum": [
+              "cohort.scored",
+              "pawl.certified",
+              "rule.compiled",
+              "rule.evaluated",
+              "rule.quarantined",
+              "rule.transitioned",
+              "source.published"
+            ]
+          }
+        }
+      }
+    }
+  ]
 }

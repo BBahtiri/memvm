@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memvm"
-version = "0.1.0"
+version = "0.1.1"
 description = "Executable, drift-aware, and anytime-valid experience compiler and advisory rule engine for AI agents"
 readme = "README.md"
 license = { text = "Apache-2.0" }

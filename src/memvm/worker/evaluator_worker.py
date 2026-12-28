@@ -369,6 +369,7 @@ class EvaluationWorker:
             decision_threshold=float(cohort["decision_threshold"]),
             min_pairs=int(cohort["min_pairs"]),
             extra_pairs_for_leakage=extra_pairs,
+            expected_sample_count=int(cohort["sample_count"]),
         )
         result: dict[str, Any] = {
             "cohort_id": cohort_id,

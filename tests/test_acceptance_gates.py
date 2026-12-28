@@ -255,6 +255,16 @@ def _validate_event_against_json_schema(
             raise AssertionError(f"Invalid trace_id: {tid!r}")
     if not isinstance(event_dict["data"], dict):
         raise TypeError("data must be a JSON object")
+    if "enum" in props["producer"] and event_dict["producer"] not in props["producer"]["enum"]:
+        raise AssertionError(f"producer not in schema enum: {event_dict['producer']!r}")
+    for rule in schema.get("allOf", []):
+        cond_prod = rule.get("if", {}).get("properties", {}).get("producer", {}).get("const")
+        if cond_prod == event_dict["producer"]:
+            allowed_types = rule.get("then", {}).get("properties", {}).get("type", {}).get("enum")
+            if isinstance(allowed_types, list) and event_dict["type"] not in allowed_types:
+                raise AssertionError(
+                    f"Event type {event_dict['type']!r} not allowed for producer {cond_prod!r}"
+                )
 
     # When jsonschema is installed (always in CI), also run Draft202012Validator + FORMAT_CHECKER
     try:

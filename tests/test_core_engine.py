@@ -1637,6 +1637,286 @@ class TestCoreEngine(unittest.TestCase):
         pkg_us_rt = ConstraintPackage.model_validate_json(pkg_us.model_dump_json())
         self.assertTrue(verify_constraint_package(pkg_us_rt, signing_key="k-us"))
 
+    def test_inherited_chain_expiry_effective_valid_until_and_inactive_ancestor(self) -> None:
+        """P1 regression: inherited child/grandchild rules must never serve stale advice or outlive ancestors."""
+        t_inh = "t-inh-chain"
+        exp_parent = self.t0 + timedelta(seconds=30)
+        exp_child = self.t0 + timedelta(hours=1)
+        exp_grandchild = self.t0 + timedelta(hours=2)
+
+        self._publish(t_inh, "src-parent", revision=1, threshold_minor=5000, valid_until=exp_parent)
+        self._publish(t_inh, "src-child", revision=1, threshold_minor=3000, valid_until=exp_child)
+        self._publish(t_inh, "src-grandchild", revision=1, threshold_minor=2000, valid_until=exp_grandchild)
+
+        self._compile_and_promote(
+            t_inh,
+            "r-parent",
+            1,
+            RuleInput(
+                source_id="src-parent",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator=Operator.GTE,
+                scope_path="base/tool:refund.reserve",
+            ),
+        )
+        self._compile_and_promote(
+            t_inh,
+            "r-child",
+            1,
+            RuleInput(
+                source_id="src-child",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator=Operator.GTE,
+                scope_path="base/tool:refund.reserve/workflow:vip",
+                parent_rule_id="r-parent",
+                parent_version=1,
+            ),
+        )
+        self._compile_and_promote(
+            t_inh,
+            "r-grandchild",
+            1,
+            RuleInput(
+                source_id="src-grandchild",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator=Operator.GTE,
+                scope_path=f"base/tool:refund.reserve/workflow:vip/tenant:{t_inh}",
+                parent_rule_id="r-child",
+                parent_version=1,
+            ),
+        )
+
+        # Before parent expiry (t0 + 10s): child & grandchild match AND report effective_valid_until == exp_parent
+        self.clock.set(self.t0 + timedelta(seconds=10))
+        child_direct_fresh = self.evaluator.evaluate(
+            t_inh,
+            EvaluationRequest(
+                rule_id="r-child",
+                tool="refund.reserve",
+                currency="USD",
+                amount_minor=4000,
+                scope_path="base/tool:refund.reserve/workflow:vip",
+            ),
+        )
+        self.assertEqual(child_direct_fresh.decision, EvaluationDecision.SUGGEST_REVIEW)
+        self.assertEqual(child_direct_fresh.reason, EvaluationReason.MATCH)
+        self.assertEqual(child_direct_fresh.source_valid_until, exp_parent)
+
+        gc_scoped_fresh = self.evaluator.evaluate(
+            t_inh,
+            EvaluationRequest(
+                tool="refund.reserve",
+                currency="USD",
+                amount_minor=2500,
+                scope_path=f"base/tool:refund.reserve/workflow:vip/tenant:{t_inh}",
+            ),
+        )
+        self.assertEqual(gc_scoped_fresh.decision, EvaluationDecision.SUGGEST_REVIEW)
+        self.assertEqual(gc_scoped_fresh.reason, EvaluationReason.MATCH)
+        self.assertEqual(gc_scoped_fresh.rule_id, "r-grandchild")
+        self.assertEqual(gc_scoped_fresh.source_valid_until, exp_parent)
+
+        pkg_child = export_constraint_package(
+            self.repo, self.clock, t_inh, "r-child", 1, signing_key="k-inh"
+        )
+        self.assertEqual(pkg_child.valid_until, exp_parent)
+        self.assertTrue(verify_constraint_package(pkg_child, signing_key="k-inh"))
+
+        pkg_gc = export_constraint_package(
+            self.repo, self.clock, t_inh, "r-grandchild", 1, signing_key="k-inh"
+        )
+        self.assertEqual(pkg_gc.valid_until, exp_parent)
+        self.assertTrue(verify_constraint_package(pkg_gc, signing_key="k-inh"))
+
+        # At exact parent expiry (t0 + 30s), BEFORE any drift worker runs:
+        # parent, child, and grandchild must ALL fail closed as STALE in direct eval, scoped eval, and export!
+        self.clock.set(exp_parent)
+        for label, req in [
+            (
+                "parent-direct",
+                EvaluationRequest(
+                    rule_id="r-parent",
+                    tool="refund.reserve",
+                    currency="USD",
+                    amount_minor=6000,
+                    scope_path="base/tool:refund.reserve",
+                ),
+            ),
+            (
+                "child-direct",
+                EvaluationRequest(
+                    rule_id="r-child",
+                    tool="refund.reserve",
+                    currency="USD",
+                    amount_minor=4000,
+                    scope_path="base/tool:refund.reserve/workflow:vip",
+                ),
+            ),
+            (
+                "child-scoped",
+                EvaluationRequest(
+                    tool="refund.reserve",
+                    currency="USD",
+                    amount_minor=4000,
+                    scope_path="base/tool:refund.reserve/workflow:vip",
+                ),
+            ),
+            (
+                "grandchild-direct",
+                EvaluationRequest(
+                    rule_id="r-grandchild",
+                    tool="refund.reserve",
+                    currency="USD",
+                    amount_minor=2500,
+                    scope_path=f"base/tool:refund.reserve/workflow:vip/tenant:{t_inh}",
+                ),
+            ),
+            (
+                "grandchild-scoped",
+                EvaluationRequest(
+                    tool="refund.reserve",
+                    currency="USD",
+                    amount_minor=2500,
+                    scope_path=f"base/tool:refund.reserve/workflow:vip/tenant:{t_inh}",
+                ),
+            ),
+        ]:
+            with self.subTest(case=label):
+                res = self.evaluator.evaluate(t_inh, req)
+                self.assertEqual(res.decision, EvaluationDecision.NO_ADVICE)
+                self.assertEqual(res.reason, EvaluationReason.STALE)
+                self.assertTrue(res.drift_probe_triggered)
+                self.assertEqual(res.source_valid_until, exp_parent)
+
+        for rule_id in ("r-child", "r-grandchild"):
+            with self.subTest(export_stale=rule_id):
+                with self.assertRaises(ConflictError) as ctx_exp:
+                    export_constraint_package(self.repo, self.clock, t_inh, rule_id, 1)
+                self.assertEqual(ctx_exp.exception.code, "STALE_SOURCE")
+
+        # Compile against an ancestor whose root source is expired must also fail closed
+        with self.assertRaises(ConflictError) as ctx_compile:
+            self.compiler.compile_rule(
+                t_inh,
+                "r-child-late",
+                1,
+                RuleInput(
+                    source_id="src-child",
+                    source_revision=1,
+                    tool="refund.reserve",
+                    currency="USD",
+                    operator=Operator.GTE,
+                    scope_path="base/tool:refund.reserve/workflow:late",
+                    parent_rule_id="r-parent",
+                    parent_version=1,
+                ),
+                actor="author-1",
+            )
+        self.assertEqual(ctx_compile.exception.code, "PARENT_RULE_UNAVAILABLE")
+
+        # Separate tenant: manually retiring root parent must immediately invalidate child & grandchild eval/export
+        t_ret = "t-inh-retire"
+        exp_far = self.t0 + timedelta(hours=6)
+        self.clock.set(self.t0)
+        self._publish(t_ret, "src-p", revision=1, threshold_minor=5000, valid_until=exp_far)
+        self._publish(t_ret, "src-c", revision=1, threshold_minor=3000, valid_until=exp_far)
+        self._publish(t_ret, "src-gc", revision=1, threshold_minor=2000, valid_until=exp_far)
+        self._compile_and_promote(
+            t_ret,
+            "rp",
+            1,
+            RuleInput(
+                source_id="src-p",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator=Operator.GTE,
+                scope_path="base/tool:refund.reserve",
+            ),
+        )
+        self._compile_and_promote(
+            t_ret,
+            "rc",
+            1,
+            RuleInput(
+                source_id="src-c",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator=Operator.GTE,
+                scope_path="base/tool:refund.reserve/workflow:wf",
+                parent_rule_id="rp",
+                parent_version=1,
+            ),
+        )
+        self.compiler.compile_rule(
+            t_ret,
+            "rgc-shadow",
+            1,
+            RuleInput(
+                source_id="src-gc",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator=Operator.GTE,
+                scope_path=f"base/tool:refund.reserve/workflow:wf/tenant:{t_ret}",
+                parent_rule_id="rc",
+                parent_version=1,
+            ),
+            actor="author-1",
+        )
+        # Manually retire grandparent rp -> rc becomes stale on eval/export AND rgc-shadow cannot activate
+        self.lifecycle.transition_rule(
+            t_ret,
+            "rp",
+            1,
+            "tx-retire-rp",
+            TransitionRequest(
+                expected_state=RuleState.ACTIVE,
+                target_state=RuleState.RETIRED,
+                review_id="rev-retire",
+            ),
+            reviewer_id="reviewer-1",
+        )
+        rc_eval = self.evaluator.evaluate(
+            t_ret,
+            EvaluationRequest(
+                rule_id="rc",
+                tool="refund.reserve",
+                currency="USD",
+                amount_minor=4000,
+                scope_path="base/tool:refund.reserve/workflow:wf",
+            ),
+        )
+        self.assertEqual(rc_eval.decision, EvaluationDecision.NO_ADVICE)
+        self.assertEqual(rc_eval.reason, EvaluationReason.STALE)
+        self.assertTrue(rc_eval.drift_probe_triggered)
+
+        with self.assertRaises(ConflictError) as ctx_rc_exp:
+            export_constraint_package(self.repo, self.clock, t_ret, "rc", 1)
+        self.assertEqual(ctx_rc_exp.exception.code, "STALE_SOURCE")
+
+        with self.assertRaises(ConflictError) as ctx_gc_act:
+            self.lifecycle.transition_rule(
+                t_ret,
+                "rgc-shadow",
+                1,
+                "tx-act-rgc",
+                TransitionRequest(
+                    expected_state=RuleState.SHADOW,
+                    target_state=RuleState.ACTIVE,
+                    review_id="rev-act-gc",
+                ),
+                reviewer_id="reviewer-1",
+            )
+        self.assertEqual(ctx_gc_act.exception.code, "PARENT_RULE_UNAVAILABLE")
+
 
 if __name__ == "__main__":
     unittest.main()

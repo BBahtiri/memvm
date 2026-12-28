@@ -738,6 +738,164 @@ class TestPostgresConcurrencyIntegration(unittest.TestCase):
         self.assertEqual(res_8000.reason, EvaluationReason.MATCH)
         self.assertEqual(res_8000.threshold_minor, 8000)
 
+    def test_inherited_ancestor_expiry_and_effective_valid_until(self) -> None:
+        from memvm.core.evaluator import RuleEvaluator
+        from memvm.core.guard_export import export_constraint_package
+        from memvm.core.models import (
+            EvaluationDecision,
+            EvaluationReason,
+            EvaluationRequest,
+        )
+        from memvm.storage.protocol import FakeClock
+
+        base_now = self.now
+        exp_parent = base_now + timedelta(seconds=30)
+        exp_child = base_now + timedelta(hours=1)
+        clock = FakeClock(base_now)
+        evaluator = RuleEvaluator(self.repo1, clock)
+
+        self._publish(self.repo1, "src-inh-p", 1, 5000, valid_until=exp_parent)
+        self._publish(self.repo1, "src-inh-c", 1, 3000, valid_until=exp_child)
+
+        self.repo1.compile_rule_atomic(
+            self.tenant_id,
+            "r-inh-p",
+            1,
+            RuleInput(
+                source_id="src-inh-p",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator="GTE",
+                scope_path="base/tool:refund.reserve",
+            ),
+            "pub-1",
+            clock.now(),
+            _noop_inherit,
+        )
+        tr_act = TransitionRequest(expected_state="SHADOW", target_state="ACTIVE", review_id="rev-1")
+        tr_digest = sha256_digest(tr_act.model_dump(mode="json"))
+        self.repo1.apply_transition_atomic(
+            self.tenant_id, "r-inh-p", 1, "tx-p-1", tr_act, tr_digest, "reviewer-1", clock.now(), _noop_inherit
+        )
+        self.repo1.compile_rule_atomic(
+            self.tenant_id,
+            "r-inh-c",
+            1,
+            RuleInput(
+                source_id="src-inh-c",
+                source_revision=1,
+                tool="refund.reserve",
+                currency="USD",
+                operator="GTE",
+                scope_path="base/tool:refund.reserve/workflow:vip",
+                parent_rule_id="r-inh-p",
+                parent_version=1,
+            ),
+            "pub-1",
+            clock.now(),
+            _noop_inherit,
+        )
+        self.repo1.apply_transition_atomic(
+            self.tenant_id, "r-inh-c", 1, "tx-c-1", tr_act, tr_digest, "reviewer-1", clock.now(), _noop_inherit
+        )
+
+        # Before parent expiry: child matches and exports effective_valid_until == exp_parent
+        pkg = export_constraint_package(self.repo1, clock, self.tenant_id, "r-inh-c", 1)
+        self.assertEqual(pkg.valid_until, exp_parent)
+
+        # At exact parent expiry: child direct, child scoped, and export all fail closed before worker runs
+        clock.set(exp_parent)
+        res_direct = evaluator.evaluate(
+            self.tenant_id,
+            EvaluationRequest(
+                rule_id="r-inh-c",
+                tool="refund.reserve",
+                currency="USD",
+                amount_minor=4000,
+                scope_path="base/tool:refund.reserve/workflow:vip",
+            ),
+        )
+        self.assertEqual(res_direct.decision, EvaluationDecision.NO_ADVICE)
+        self.assertEqual(res_direct.reason, EvaluationReason.STALE)
+        self.assertEqual(res_direct.source_valid_until, exp_parent)
+
+        res_scoped = evaluator.evaluate(
+            self.tenant_id,
+            EvaluationRequest(
+                tool="refund.reserve",
+                currency="USD",
+                amount_minor=4000,
+                scope_path="base/tool:refund.reserve/workflow:vip",
+            ),
+        )
+        self.assertEqual(res_scoped.decision, EvaluationDecision.NO_ADVICE)
+        self.assertEqual(res_scoped.reason, EvaluationReason.STALE)
+        self.assertEqual(res_scoped.source_valid_until, exp_parent)
+
+        with self.assertRaises(ConflictError) as ctx_exp:
+            export_constraint_package(self.repo1, clock, self.tenant_id, "r-inh-c", 1)
+        self.assertEqual(ctx_exp.exception.code, "STALE_SOURCE")
+
+    def test_cohort_unique_case_id_and_sample_count_gate(self) -> None:
+        from memvm.core.models import PairRecordInput
+
+        self.repo1.create_cohort(
+            self.tenant_id,
+            {
+                "cohort_id": "coh-pg-gate",
+                "rule_id": "r-pg-gate",
+                "candidate_version": 1,
+                "use_case": "refund-review",
+                "model_revision": "m1",
+                "tool_set": ["refund.reserve"],
+                "source_id": "src-pg-gate",
+                "source_revision": 1,
+                "target_population": "all",
+                "sample_count": 2,
+                "decision_threshold": 0.05,
+                "min_pairs": 1,
+                "created_by": "rev-1",
+                "created_at": self.now,
+            },
+        )
+        p1 = PairRecordInput(
+            pair_id="p-pg-1",
+            case_id="case-pg-1",
+            split="EVAL",
+            split_group="g-pg-1",
+            branch_order="WITH_FIRST",
+            inputs_equivalent=True,
+            with_advice_correct=True,
+            without_advice_correct=False,
+        )
+        self.repo1.add_pairs(self.tenant_id, "coh-pg-gate", [p1], self.now)
+
+        # Duplicate case_id across separate add_pairs calls hits PG unique index -> DUPLICATE_CASE_ID
+        with self.assertRaises(ConflictError) as ctx_dup:
+            self.repo1.add_pairs(
+                self.tenant_id,
+                "coh-pg-gate",
+                [p1.model_copy(update={"pair_id": "p-pg-dup"})],
+                self.now,
+            )
+        self.assertEqual(ctx_dup.exception.code, "DUPLICATE_CASE_ID")
+
+        # Under-filled cohort (1 of 2) cannot finalize -> COHORT_SAMPLE_COUNT_MISMATCH
+        with self.assertRaises(ConflictError) as ctx_mm:
+            self.repo1.finalize_cohort_atomic(self.tenant_id, "coh-pg-gate", self.now)
+        self.assertEqual(ctx_mm.exception.code, "COHORT_SAMPLE_COUNT_MISMATCH")
+
+        # Adding 2nd distinct case allows finalization cleanly
+        self.repo1.add_pairs(
+            self.tenant_id,
+            "coh-pg-gate",
+            [p1.model_copy(update={"pair_id": "p-pg-2", "case_id": "case-pg-2", "split_group": "g-pg-2"})],
+            self.now,
+        )
+        job = self.repo1.finalize_cohort_atomic(self.tenant_id, "coh-pg-gate", self.now)
+        self.assertEqual(job.job_type.value, "EVAL_COHORT")
+
 
 if __name__ == "__main__":
     unittest.main()

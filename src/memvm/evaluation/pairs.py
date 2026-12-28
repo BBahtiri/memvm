@@ -101,11 +101,15 @@ def score_cohort(
     decision_threshold: float = 0.05,
     min_pairs: int = 20,
     extra_pairs_for_leakage: Iterable[PairRecordInput | Mapping[str, Any]] | None = None,
+    expected_sample_count: int | None = None,
 ) -> dict[str, Any]:
     """Score fixed-cohort ``mem_pairs`` records with cross-cohort leakage and safety gates.
 
     Implements Spec Section 7.1:
     - Enforces cross-cohort split leakage across ``pairs`` and ``extra_pairs_for_leakage``.
+    - Enforces unique ``case_id`` across pairs within the cohort (strict 1-pair-per-case).
+    - When ``expected_sample_count`` is provided, requires submitted ``EVAL``/``HOLDOUT``
+      cases to equal ``expected_sample_count`` (preventing early stopping / under-filling).
     - Evaluates ``EVAL`` and ``HOLDOUT`` rows (``TRAIN`` rows participate only in leakage checks).
     - Counts ``critical_regressions`` across ALL ``EVAL``/``HOLDOUT`` rows, EVEN IF excluded.
     - Returns ``paired_difference = None`` (and ``None`` cost/latency means) when
@@ -122,10 +126,21 @@ def score_cohort(
     if type(min_pairs) is not int or min_pairs < 1:
         raise ValidationError("INVALID_COHORT_CONFIG", "min_pairs must be a positive integer")
 
+    if expected_sample_count is not None:
+        if type(expected_sample_count) is not int or expected_sample_count < 1:
+            raise ValidationError(
+                "INVALID_COHORT_CONFIG", "expected_sample_count must be a positive integer"
+            )
+        if min_pairs > expected_sample_count:
+            raise ValidationError(
+                "INVALID_COHORT_CONFIG", "min_pairs cannot exceed expected_sample_count"
+            )
+
     pair_list = list(pairs)
     extra_list = None if extra_pairs_for_leakage is None else list(extra_pairs_for_leakage)
     check_split_leakage(pair_list, extra_list)
 
+    seen_case_ids: set[str] = set()
     total_pairs = len(pair_list)
     train_pairs = 0
     eval_holdout_pairs = 0
@@ -156,6 +171,16 @@ def score_cohort(
     }
 
     for pair in pair_list:
+        raw_case_id = _get_field(pair, "case_id")
+        if type(raw_case_id) is not str or not raw_case_id.strip():
+            raise ValidationError("INVALID_PAIR_RECORD", "case_id must be a non-empty string")
+        if raw_case_id in seen_case_ids:
+            raise ValidationError(
+                "DUPLICATE_CASE_ID",
+                f"Duplicate case_id {raw_case_id!r} in cohort; each case may appear at most once",
+            )
+        seen_case_ids.add(raw_case_id)
+
         split = _normalize_split(_get_field(pair, "split"))
         split_counts[split] += 1
 
@@ -226,6 +251,12 @@ def score_cohort(
         cost_delta_sum += cost_delta_minor
         latency_delta_sum += latency_delta_ms
 
+    if expected_sample_count is not None and eval_holdout_pairs != expected_sample_count:
+        raise ValidationError(
+            "COHORT_SAMPLE_COUNT_MISMATCH",
+            f"Cohort requires exactly {expected_sample_count} EVAL/HOLDOUT cases, found {eval_holdout_pairs}",
+        )
+
     if valid_pairs == 0:
         paired_difference: float | None = None
         mean_cost_delta_minor: float | None = None
@@ -248,6 +279,7 @@ def score_cohort(
         "total_pairs": total_pairs,
         "train_pairs": train_pairs,
         "eval_holdout_pairs": eval_holdout_pairs,
+        "distinct_cases": eval_holdout_pairs,
         "valid_pairs": valid_pairs,
         "excluded_pairs": excluded_pairs,
         "exclusion_counts": dict(sorted(exclusion_counts.items())),

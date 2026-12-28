@@ -133,7 +133,7 @@ CREATE TABLE IF NOT EXISTS eval_cohorts (
     target_population TEXT NOT NULL,
     sample_count INT NOT NULL CHECK (sample_count >= 1),
     decision_threshold DOUBLE PRECISION NOT NULL,
-    min_pairs INT NOT NULL CHECK (min_pairs >= 1),
+    min_pairs INT NOT NULL CHECK (min_pairs >= 1 AND min_pairs <= sample_count),
     status TEXT NOT NULL CHECK (status IN ('FROZEN', 'SEALED', 'COMPLETED', 'FAILED')),
     summary_json TEXT NULL,
     created_by TEXT NOT NULL,
@@ -167,6 +167,9 @@ CREATE TABLE IF NOT EXISTS mem_pairs (
     FOREIGN KEY (tenant_id, cohort_id)
         REFERENCES eval_cohorts (tenant_id, cohort_id)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_mem_pairs_cohort_case
+    ON mem_pairs (tenant_id, cohort_id, case_id);
 
 CREATE INDEX IF NOT EXISTS idx_mem_pairs_cohort_split
     ON mem_pairs (tenant_id, cohort_id, split, critical_regression);

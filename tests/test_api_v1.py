@@ -339,9 +339,9 @@ class TestApiV1(unittest.TestCase):
             "source_id": "large-refund",
             "source_revision": 1,
             "target_population": "us-refunds",
-            "sample_count": 20,
+            "sample_count": 2,
             "decision_threshold": 0.05,
-            "min_pairs": 10,
+            "min_pairs": 2,
         }
         r_coh = self.client.post("/v1/cohorts", json=cohort_payload, headers=rev)
         self.assertEqual(r_coh.status_code, 201, r_coh.text)
@@ -2010,6 +2010,254 @@ class TestApiV1(unittest.TestCase):
 
         metrics_text = self.client.get("/metrics").text
         self.assertIn("memvm_source_age_seconds_count 2", metrics_text)
+
+    def test_v011_review_regressions_inherited_expiry_cohort_guards_and_contracts(self) -> None:
+        """End-to-end HTTP regression for all 3 review findings (P1 inheritance, P1 cohorts, P2 contracts)."""
+        from memvm.core.canonical import format_utc
+
+        base_now = self.clock.now()
+        pub = self._auth(tenant_id="acme", subject="pub-v011", roles=["publisher"])
+        rev = self._auth(tenant_id="acme", subject="rev-v011", roles=["reviewer"])
+        host = self._auth(tenant_id="acme", subject="host-v011", roles=["host"])
+        epoch_prod = self._auth(
+            tenant_id="acme", subject="svc-epoch", roles=["event_producer"], producer="epoch"
+        )
+        host_prod = self._auth(
+            tenant_id="acme", subject="svc-host", roles=["event_producer"], producer="host"
+        )
+
+        # --- Finding 1: parent expires at +30s, child expires at +1h ---
+        exp_parent = base_now + timedelta(seconds=30)
+        exp_child = base_now + timedelta(hours=1)
+        self.assertEqual(
+            self.client.put(
+                "/v1/sources/src-p-30s",
+                json={"revision": 1, "threshold_minor": 5000, "valid_until": format_utc(exp_parent)},
+                headers=pub,
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/v1/sources/src-c-1h",
+                json={"revision": 1, "threshold_minor": 3000, "valid_until": format_utc(exp_child)},
+                headers=pub,
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/v1/rules/r-p-30s/versions/1",
+                json={
+                    "source_id": "src-p-30s",
+                    "source_revision": 1,
+                    "tool": "refund.reserve",
+                    "currency": "USD",
+                    "operator": "GTE",
+                    "scope_path": "base/tool:refund.reserve",
+                },
+                headers=pub,
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/v1/rules/r-p-30s/versions/1/transitions/tx-p",
+                json={"expected_state": "SHADOW", "target_state": "ACTIVE", "review_id": "rev-p"},
+                headers=rev,
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/v1/rules/r-c-1h/versions/1",
+                json={
+                    "source_id": "src-c-1h",
+                    "source_revision": 1,
+                    "tool": "refund.reserve",
+                    "currency": "USD",
+                    "operator": "GTE",
+                    "scope_path": "base/tool:refund.reserve/workflow:vip",
+                    "parent_rule_id": "r-p-30s",
+                    "parent_version": 1,
+                },
+                headers=pub,
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/v1/rules/r-c-1h/versions/1/transitions/tx-c",
+                json={"expected_state": "SHADOW", "target_state": "ACTIVE", "review_id": "rev-c"},
+                headers=rev,
+            ).status_code,
+            200,
+        )
+
+        # Before expiry: evaluation with optional run_id succeeds (200) and exports effective valid_until == exp_parent
+        r_fresh = self.client.post(
+            "/v1/evaluations",
+            json={
+                "run_id": "run-standalone-1",
+                "rule_id": "r-c-1h",
+                "tool": "refund.reserve",
+                "currency": "USD",
+                "amount_minor": 4000,
+                "scope_path": "base/tool:refund.reserve/workflow:vip",
+            },
+            headers=host,
+        )
+        self.assertEqual(r_fresh.status_code, 200, r_fresh.text)
+        self.assertEqual(r_fresh.json()["reason"], "MATCH")
+        self.assertEqual(r_fresh.json()["source_valid_until"], format_utc(exp_parent))
+
+        r_pkg_fresh = self.client.get("/v1/rules/r-c-1h/versions/1/constraint-package", headers=host)
+        self.assertEqual(r_pkg_fresh.status_code, 200, r_pkg_fresh.text)
+        self.assertEqual(r_pkg_fresh.json()["valid_until"], format_utc(exp_parent))
+
+        # After parent expiry (t0 + 30s), before drift worker: direct, scoped, and export all fail closed
+        self.clock.set(exp_parent)
+        r_child_direct = self.client.post(
+            "/v1/evaluations",
+            json={
+                "run_id": "run-standalone-2",
+                "rule_id": "r-c-1h",
+                "tool": "refund.reserve",
+                "currency": "USD",
+                "amount_minor": 4000,
+                "scope_path": "base/tool:refund.reserve/workflow:vip",
+            },
+            headers=host,
+        )
+        self.assertEqual(r_child_direct.status_code, 200)
+        self.assertEqual(r_child_direct.json()["decision"], "NO_ADVICE")
+        self.assertEqual(r_child_direct.json()["reason"], "STALE")
+        self.assertEqual(r_child_direct.json()["source_valid_until"], format_utc(exp_parent))
+
+        r_child_scoped = self.client.post(
+            "/v1/evaluations",
+            json={
+                "run_id": "run-standalone-3",
+                "tool": "refund.reserve",
+                "currency": "USD",
+                "amount_minor": 4000,
+                "scope_path": "base/tool:refund.reserve/workflow:vip",
+            },
+            headers=host,
+        )
+        self.assertEqual(r_child_scoped.status_code, 200)
+        self.assertEqual(r_child_scoped.json()["decision"], "NO_ADVICE")
+        self.assertEqual(r_child_scoped.json()["reason"], "STALE")
+
+        r_pkg_stale = self.client.get("/v1/rules/r-c-1h/versions/1/constraint-package", headers=host)
+        self._assert_error_envelope(r_pkg_stale, status_code=409, code="STALE_SOURCE")
+
+        # --- Finding 2: duplicate case_id rejected (409) & under-filled cohort finalize rejected (409) ---
+        r_bad_coh = self.client.post(
+            "/v1/cohorts",
+            json={
+                "cohort_id": "coh-invalid-min",
+                "rule_id": "r-p-30s",
+                "candidate_version": 1,
+                "use_case": "review",
+                "model_revision": "m1",
+                "tool_set": ["refund.reserve"],
+                "source_id": "src-p-30s",
+                "source_revision": 1,
+                "target_population": "all",
+                "sample_count": 10,
+                "min_pairs": 20,
+            },
+            headers=rev,
+        )
+        self.assertEqual(r_bad_coh.status_code, 422)
+
+        self.assertEqual(
+            self.client.post(
+                "/v1/cohorts",
+                json={
+                    "cohort_id": "coh-v011-100",
+                    "rule_id": "r-p-30s",
+                    "candidate_version": 1,
+                    "use_case": "review",
+                    "model_revision": "m1",
+                    "tool_set": ["refund.reserve"],
+                    "source_id": "src-p-30s",
+                    "source_revision": 1,
+                    "target_population": "all",
+                    "sample_count": 100,
+                    "min_pairs": 20,
+                },
+                headers=rev,
+            ).status_code,
+            201,
+        )
+        dup_batch = {
+            "pairs": [
+                {
+                    "pair_id": f"p-dup-{i}",
+                    "case_id": "case-same",
+                    "split": "EVAL",
+                    "split_group": "g-same",
+                    "branch_order": "WITH_FIRST",
+                    "inputs_equivalent": True,
+                    "with_advice_correct": True,
+                    "without_advice_correct": False,
+                }
+                for i in range(20)
+            ]
+        }
+        r_dup_case = self.client.post("/v1/cohorts/coh-v011-100/pairs", json=dup_batch, headers=rev)
+        self._assert_error_envelope(r_dup_case, status_code=409, code="DUPLICATE_CASE_ID")
+
+        distinct_20 = {
+            "pairs": [
+                {
+                    "pair_id": f"p-dist-{i}",
+                    "case_id": f"case-dist-{i}",
+                    "split": "EVAL",
+                    "split_group": f"g-dist-{i}",
+                    "branch_order": "WITH_FIRST",
+                    "inputs_equivalent": True,
+                    "with_advice_correct": True,
+                    "without_advice_correct": False,
+                }
+                for i in range(20)
+            ]
+        }
+        self.assertEqual(
+            self.client.post("/v1/cohorts/coh-v011-100/pairs", json=distinct_20, headers=rev).status_code,
+            200,
+        )
+        r_underfilled = self.client.post("/v1/cohorts/coh-v011-100/finalize", headers=rev)
+        self._assert_error_envelope(r_underfilled, status_code=409, code="COHORT_SAMPLE_COUNT_MISMATCH")
+
+        # --- Finding 3: standalone host events + epoch.resolved + operation.reserved all accepted ---
+        for idx, (hdrs, prod, ev_type) in enumerate(
+            [
+                (host_prod, "host", "tool.observed"),
+                (epoch_prod, "epoch", "epoch.resolved"),
+                (epoch_prod, "epoch", "operation.reserved"),
+            ],
+            start=1,
+        ):
+            r_ev = self.client.post(
+                "/v1/events",
+                json={
+                    "v": 1,
+                    "tenant_id": "acme",
+                    "producer": prod,
+                    "stream_id": f"stream-v011-{idx}",
+                    "seq": 1,
+                    "event_id": f"evt-v011-{idx}",
+                    "run_id": f"run-v011-{idx}",
+                    "occurred_at": format_utc(base_now),
+                    "type": ev_type,
+                    "data": {"tool": "refund.reserve"},
+                },
+                headers=hdrs,
+            )
+            self.assertEqual(r_ev.status_code, 202, r_ev.text)
 
 
 if __name__ == "__main__":

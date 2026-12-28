@@ -148,8 +148,10 @@ class TestEvaluationWorker(unittest.TestCase):
         source_revision: int = 1,
         decision_threshold: float = 0.05,
         min_pairs: int = 20,
+        sample_count: int | None = None,
         tenant_id: str = "acme",
     ) -> dict[str, Any]:
+        resolved_sample_count = min_pairs if sample_count is None else sample_count
         return self.repo.create_cohort(
             tenant_id,
             {
@@ -162,7 +164,7 @@ class TestEvaluationWorker(unittest.TestCase):
                 "source_id": source_id,
                 "source_revision": source_revision,
                 "target_population": "all",
-                "sample_count": 20,
+                "sample_count": resolved_sample_count,
                 "decision_threshold": decision_threshold,
                 "min_pairs": min_pairs,
                 "created_by": "rev-1",
@@ -1087,6 +1089,7 @@ class TestEvaluationWorker(unittest.TestCase):
                         "source_id": "src-api",
                         "source_revision": 1,
                         "target_population": "all",
+                        "sample_count": 1,
                         "min_pairs": 1,
                     },
                     headers=rev_h,
@@ -1131,6 +1134,7 @@ class TestEvaluationWorker(unittest.TestCase):
                         "source_id": "src-api",
                         "source_revision": 1,
                         "target_population": "all",
+                        "sample_count": 1,
                         "min_pairs": 1,
                     },
                     headers=rev_h,
@@ -1431,6 +1435,23 @@ class TestEvaluationWorker(unittest.TestCase):
         self._compile_rule("r-park", version=1, source_id="src-park")
         self._create_cohort(
             "coh-park-worker", rule_id="r-park", candidate_version=1, source_id="src-park", min_pairs=1
+        )
+        self.repo.add_pairs(
+            "acme",
+            "coh-park-worker",
+            [
+                PairRecordInput(
+                    pair_id="p-park-1",
+                    case_id="c-park-1",
+                    split="EVAL",
+                    split_group="g-park-1",
+                    branch_order="WITH_FIRST",
+                    inputs_equivalent=True,
+                    with_advice_correct=True,
+                    without_advice_correct=False,
+                )
+            ],
+            self.clock.now(),
         )
         job = self.repo.finalize_cohort_atomic("acme", "coh-park-worker", self.clock.now())
 

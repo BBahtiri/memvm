@@ -318,7 +318,7 @@ class TestCliAndMcp(unittest.TestCase):
                         "source_id": "ord-7",
                         "source_revision": 1,
                         "target_population": "high-value-usd",
-                        "sample_count": 20,
+                        "sample_count": 12,
                         "decision_threshold": 0.05,
                         "min_pairs": 10,
                     }
@@ -829,7 +829,7 @@ class TestCliAndMcp(unittest.TestCase):
                 self.assertEqual(init_result["protocolVersion"], "2025-11-25")
                 self.assertEqual(init_result["capabilities"], {"tools": {}})
                 self.assertEqual(
-                    init_result["serverInfo"], {"name": "memvm", "version": "0.1.0"}
+                    init_result["serverInfo"], {"name": "memvm", "version": "0.1.1"}
                 )
 
                 # 2. notifications/initialized + notifications/cancelled MUST emit ZERO responses
@@ -1282,7 +1282,7 @@ class TestCliAndMcp(unittest.TestCase):
                         "source_id": "ord-7",
                         "source_revision": 1,
                         "target_population": "all",
-                        "sample_count": 2,
+                        "sample_count": 1,
                         "decision_threshold": 0.05,
                         "min_pairs": 1,
                     }

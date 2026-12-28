@@ -670,6 +670,7 @@ class TestEventsAndTraces(unittest.TestCase):
                 {
                     "tool.observed",
                     "case.decided",
+                    "epoch.resolved",
                     "operation.reserved",
                     "operation.conflict",
                     "operation.rejected",
@@ -680,10 +681,10 @@ class TestEventsAndTraces(unittest.TestCase):
         self.assertIn("epoch", DEFAULT_PRODUCER_ALLOWLIST)
         self.assertIn("memvm", DEFAULT_PRODUCER_ALLOWLIST)
 
-        # All 5 projectable types produce deterministic RawTraceRecord
+        # All 6 projectable types produce deterministic RawTraceRecord
         long_event_id = "e" * 128
         for idx, ev_type in enumerate(sorted(PROJECTABLE_EVENT_TYPES), start=1):
-            producer = "epoch" if ev_type.startswith("operation.") else "case_adapter"
+            producer = "epoch" if ev_type.startswith(("operation.", "epoch.")) else "case_adapter"
             ev = self._make_event(
                 producer=producer,
                 seq=idx,
@@ -800,6 +801,47 @@ class TestEventsAndTraces(unittest.TestCase):
         with self.assertRaises(ValidationError) as ctx_bm_type:
             build_memvm_event("acme", "s-1", 1, "run-1", "operation.reserved", {"ok": True})
         self.assertEqual(ctx_bm_type.exception.code, "UNTRUSTED_EVENT_TYPE")
+
+    def test_event_schema_and_runtime_allowlist_1_to_1_parity_and_epoch_resolved(self) -> None:
+        """P2 regression: published JSON Schema and runtime producer allowlist must match 1:1."""
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        producer_prop = schema["properties"]["producer"]
+        self.assertEqual(producer_prop.get("enum"), sorted(DEFAULT_PRODUCER_ALLOWLIST.keys()))
+
+        schema_allowlist: dict[str, list[str]] = {}
+        for rule in schema.get("allOf", []):
+            cond = rule.get("if", {}).get("properties", {}).get("producer", {})
+            then_types = rule.get("then", {}).get("properties", {}).get("type", {}).get("enum")
+            if "const" in cond and isinstance(then_types, list):
+                schema_allowlist[cond["const"]] = list(then_types)
+
+        expected_allowlist = {
+            producer: sorted(types) for producer, types in DEFAULT_PRODUCER_ALLOWLIST.items()
+        }
+        self.assertEqual(schema_allowlist, expected_allowlist)
+
+        # epoch.resolved is allowlisted + projectable alongside operation.reserved
+        self.assertIn("epoch.resolved", DEFAULT_PRODUCER_ALLOWLIST["epoch"])
+        self.assertIn("epoch.resolved", PROJECTABLE_EVENT_TYPES)
+        ev_resolved = self._make_event(
+            producer="epoch",
+            stream_id="op-resolved-1",
+            seq=1,
+            event_id="evt-epoch-res-1",
+            run_id="run-res-1",
+            event_type="epoch.resolved",
+            data={"tool": "refund.reserve", "order_id": "ord-7"},
+        )
+        res = self.event_service.ingest_event(
+            ev_resolved,
+            principal_tenant_id="acme",
+            principal_subject="svc-epoch",
+            principal_producer="epoch",
+        )
+        self.assertEqual(res.status, "ACCEPTED")
+        traces = self.trace_service.search("acme", tool="refund.reserve")
+        self.assertEqual(len(traces), 1)
+        self.assertEqual(traces[0].result_status, "RESOLVED")
 
 
 if __name__ == "__main__":

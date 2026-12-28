@@ -837,39 +837,78 @@ class SQLiteRepository:
             parent_source_rev: SourceRevisionRecord | None = None
             if rule_input.parent_rule_id is not None:
                 assert rule_input.parent_version is not None
-                parent_row = conn.execute(
-                    """
-                    SELECT *
-                    FROM rule_versions
-                    WHERE tenant_id = ? AND rule_id = ? AND version = ?
-                    """,
-                    (tenant_id, rule_input.parent_rule_id, rule_input.parent_version),
-                ).fetchone()
-                if parent_row is None:
-                    raise NotFoundError(
-                        "PARENT_RULE_NOT_FOUND",
-                        f"Parent rule {rule_input.parent_rule_id!r} v{rule_input.parent_version} not found",
-                    )
-                parent_record = self._row_to_rule_version(parent_row)
-                if parent_record.state not in (RuleState.SHADOW, RuleState.ACTIVE):
-                    raise ConflictError(
-                        "PARENT_RULE_UNAVAILABLE",
-                        f"Parent rule {parent_record.rule_id!r} v{parent_record.version} is {parent_record.state.value}",
-                    )
-                parent_sr_row = conn.execute(
-                    """
-                    SELECT *
-                    FROM source_revisions
-                    WHERE tenant_id = ? AND source_id = ? AND revision = ?
-                    """,
-                    (tenant_id, parent_record.source_id, parent_record.source_revision),
-                ).fetchone()
-                if parent_sr_row is None:
-                    raise ConflictError(
-                        "PARENT_RULE_UNAVAILABLE",
-                        "Parent rule source revision is missing",
-                    )
-                parent_source_rev = self._row_to_source_revision(parent_sr_row)
+                visited: set[tuple[str, int]] = {(rule_id, version)}
+                cur_anc_id: str | None = rule_input.parent_rule_id
+                cur_anc_ver: int | None = rule_input.parent_version
+                depth = 0
+                while cur_anc_id is not None:
+                    assert cur_anc_ver is not None
+                    if depth >= 64 or (cur_anc_id, cur_anc_ver) in visited:
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            "Ancestor rule chain is cyclic or exceeds maximum depth",
+                        )
+                    visited.add((cur_anc_id, cur_anc_ver))
+                    anc_row = conn.execute(
+                        """
+                        SELECT *
+                        FROM rule_versions
+                        WHERE tenant_id = ? AND rule_id = ? AND version = ?
+                        """,
+                        (tenant_id, cur_anc_id, cur_anc_ver),
+                    ).fetchone()
+                    if anc_row is None:
+                        if depth == 0:
+                            raise NotFoundError(
+                                "PARENT_RULE_NOT_FOUND",
+                                f"Parent rule {cur_anc_id!r} v{cur_anc_ver} not found",
+                            )
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            f"Ancestor rule {cur_anc_id!r} v{cur_anc_ver} does not exist",
+                        )
+                    anc_record = self._row_to_rule_version(anc_row)
+                    if anc_record.state not in (RuleState.SHADOW, RuleState.ACTIVE):
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            f"Parent rule {anc_record.rule_id!r} v{anc_record.version} is {anc_record.state.value}",
+                        )
+                    anc_ptr_row = conn.execute(
+                        """
+                        SELECT current_revision
+                        FROM source_pointers
+                        WHERE tenant_id = ? AND source_id = ?
+                        """,
+                        (tenant_id, anc_record.source_id),
+                    ).fetchone()
+                    anc_sr_row = conn.execute(
+                        """
+                        SELECT *
+                        FROM source_revisions
+                        WHERE tenant_id = ? AND source_id = ? AND revision = ?
+                        """,
+                        (tenant_id, anc_record.source_id, anc_record.source_revision),
+                    ).fetchone()
+                    if anc_ptr_row is None or anc_sr_row is None:
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            "Parent rule source revision is missing",
+                        )
+                    anc_source_rev = self._row_to_source_revision(anc_sr_row)
+                    if (
+                        anc_record.source_revision != anc_ptr_row["current_revision"]
+                        or anc_source_rev.valid_until <= now_utc
+                    ):
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            f"Ancestor rule {anc_record.rule_id!r} v{anc_record.version} source is stale or expired",
+                        )
+                    if depth == 0:
+                        parent_record = anc_record
+                        parent_source_rev = anc_source_rev
+                    cur_anc_id = anc_record.parent_rule_id
+                    cur_anc_ver = anc_record.parent_version
+                    depth += 1
 
             ptr_row = conn.execute(
                 """
@@ -1181,56 +1220,77 @@ class SQLiteRepository:
 
                     if candidate.parent_rule_id is not None:
                         assert candidate.parent_version is not None
-                        parent_row = conn.execute(
-                            """
-                            SELECT *
-                            FROM rule_versions
-                            WHERE tenant_id = ? AND rule_id = ? AND version = ?
-                            """,
-                            (tenant_id, candidate.parent_rule_id, candidate.parent_version),
-                        ).fetchone()
-                        if parent_row is None:
-                            raise ConflictError(
-                                "PARENT_RULE_UNAVAILABLE",
-                                "Parent rule version does not exist",
-                            )
-                        parent_record = self._row_to_rule_version(parent_row)
-                        if parent_record.state != RuleState.ACTIVE:
-                            raise ConflictError(
-                                "PARENT_RULE_UNAVAILABLE",
-                                f"Parent rule {parent_record.rule_id!r} v{parent_record.version} must be ACTIVE",
-                            )
-                        p_ptr = conn.execute(
-                            """
-                            SELECT current_revision
-                            FROM source_pointers
-                            WHERE tenant_id = ? AND source_id = ?
-                            """,
-                            (tenant_id, parent_record.source_id),
-                        ).fetchone()
-                        p_sr = conn.execute(
-                            """
-                            SELECT *
-                            FROM source_revisions
-                            WHERE tenant_id = ? AND source_id = ? AND revision = ?
-                            """,
-                            (tenant_id, parent_record.source_id, parent_record.source_revision),
-                        ).fetchone()
-                        if p_ptr is None or p_sr is None:
-                            raise ConflictError(
-                                "PARENT_RULE_UNAVAILABLE",
-                                "Parent rule source revision is missing",
-                            )
-                        parent_source_rev = self._row_to_source_revision(p_sr)
-                        if (
-                            parent_record.source_revision != p_ptr["current_revision"]
-                            or parent_source_rev.valid_until <= now_utc
-                        ):
-                            raise ConflictError(
-                                "PARENT_RULE_UNAVAILABLE",
-                                "Parent rule source is stale or expired",
-                            )
+                        visited_anc: set[tuple[str, int]] = {(rule_id, version)}
+                        cur_anc_id: str | None = candidate.parent_rule_id
+                        cur_anc_ver: int | None = candidate.parent_version
+                        depth = 0
+                        parent_record: RuleVersionRecord | None = None
+                        parent_source_rev: SourceRevisionRecord | None = None
+                        while cur_anc_id is not None:
+                            assert cur_anc_ver is not None
+                            if depth >= 64 or (cur_anc_id, cur_anc_ver) in visited_anc:
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    "Ancestor rule chain is cyclic or exceeds maximum depth",
+                                )
+                            visited_anc.add((cur_anc_id, cur_anc_ver))
+                            anc_row = conn.execute(
+                                """
+                                SELECT *
+                                FROM rule_versions
+                                WHERE tenant_id = ? AND rule_id = ? AND version = ?
+                                """,
+                                (tenant_id, cur_anc_id, cur_anc_ver),
+                            ).fetchone()
+                            if anc_row is None:
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    "Parent rule version does not exist",
+                                )
+                            anc_record = self._row_to_rule_version(anc_row)
+                            if anc_record.state != RuleState.ACTIVE:
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    f"Parent rule {anc_record.rule_id!r} v{anc_record.version} must be ACTIVE",
+                                )
+                            p_ptr = conn.execute(
+                                """
+                                SELECT current_revision
+                                FROM source_pointers
+                                WHERE tenant_id = ? AND source_id = ?
+                                """,
+                                (tenant_id, anc_record.source_id),
+                            ).fetchone()
+                            p_sr = conn.execute(
+                                """
+                                SELECT *
+                                FROM source_revisions
+                                WHERE tenant_id = ? AND source_id = ? AND revision = ?
+                                """,
+                                (tenant_id, anc_record.source_id, anc_record.source_revision),
+                            ).fetchone()
+                            if p_ptr is None or p_sr is None:
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    "Parent rule source revision is missing",
+                                )
+                            anc_source_rev = self._row_to_source_revision(p_sr)
+                            if (
+                                anc_record.source_revision != p_ptr["current_revision"]
+                                or anc_source_rev.valid_until <= now_utc
+                            ):
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    "Parent rule source is stale or expired",
+                                )
+                            if depth == 0:
+                                parent_record = anc_record
+                                parent_source_rev = anc_source_rev
+                            cur_anc_id = anc_record.parent_rule_id
+                            cur_anc_ver = anc_record.parent_version
+                            depth += 1
 
+                        assert parent_record is not None and parent_source_rev is not None
                         # Ruling 3: reconstruct RuleInput from locked candidate for unified validator signature
                         child_input = RuleInput(
                             source_id=candidate.source_id,
@@ -1398,6 +1458,118 @@ class SQLiteRepository:
     # Strictly Read-Only Single-Snapshot Evaluation Queries
     # ------------------------------------------------------------------
 
+    def _resolve_ancestor_freshness_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        tenant_id: str,
+        rule: RuleVersionRecord,
+        own_valid_until: datetime,
+    ) -> tuple[datetime, bool]:
+        """Walk explicit parent_rule_id/parent_version chain inside the active read snapshot.
+
+        Returns ``(effective_valid_until, ancestor_stale)`` where ``effective_valid_until``
+        is the earliest ``valid_until`` across ``rule`` and all reachable ancestors, and
+        ``ancestor_stale`` is ``True`` if any ancestor is missing, cyclic, non-ACTIVE, or
+        bound to a superseded/missing source revision.
+        """
+        if rule.parent_rule_id is None or rule.parent_version is None:
+            return own_valid_until, False
+
+        rows = conn.execute(
+            """
+            WITH RECURSIVE chain(
+                rule_id, version, parent_rule_id, parent_version,
+                state, source_revision, current_revision, sr_valid_until, depth
+            ) AS (
+                SELECT
+                    rv.rule_id,
+                    rv.version,
+                    rv.parent_rule_id,
+                    rv.parent_version,
+                    rv.state,
+                    rv.source_revision,
+                    sp.current_revision,
+                    sr.valid_until AS sr_valid_until,
+                    1 AS depth
+                FROM rule_versions rv
+                LEFT JOIN source_pointers sp
+                  ON sp.tenant_id = rv.tenant_id
+                 AND sp.source_id = rv.source_id
+                LEFT JOIN source_revisions sr
+                  ON sr.tenant_id = rv.tenant_id
+                 AND sr.source_id = rv.source_id
+                 AND sr.revision = rv.source_revision
+                WHERE rv.tenant_id = ?
+                  AND rv.rule_id = ?
+                  AND rv.version = ?
+                UNION ALL
+                SELECT
+                    p.rule_id,
+                    p.version,
+                    p.parent_rule_id,
+                    p.parent_version,
+                    p.state,
+                    p.source_revision,
+                    sp.current_revision,
+                    sr.valid_until AS sr_valid_until,
+                    c.depth + 1 AS depth
+                FROM chain c
+                JOIN rule_versions p
+                  ON p.tenant_id = ?
+                 AND p.rule_id = c.parent_rule_id
+                 AND p.version = c.parent_version
+                LEFT JOIN source_pointers sp
+                  ON sp.tenant_id = p.tenant_id
+                 AND sp.source_id = p.source_id
+                LEFT JOIN source_revisions sr
+                  ON sr.tenant_id = p.tenant_id
+                 AND sr.source_id = p.source_id
+                 AND sr.revision = p.source_revision
+                WHERE c.parent_rule_id IS NOT NULL
+                  AND c.parent_version IS NOT NULL
+                  AND c.depth < 64
+            )
+            SELECT * FROM chain ORDER BY depth ASC
+            """,
+            (tenant_id, rule.parent_rule_id, rule.parent_version, tenant_id),
+        ).fetchall()
+
+        effective_valid_until = own_valid_until
+        visited: set[tuple[str, int]] = {(rule.rule_id, rule.version)}
+        expected: tuple[str, int] | None = (rule.parent_rule_id, rule.parent_version)
+        ancestor_stale = False
+
+        if not rows:
+            return effective_valid_until, True
+
+        for arow in rows:
+            key = (str(arow["rule_id"]), int(arow["version"]))
+            if expected is None or key != expected or key in visited:
+                ancestor_stale = True
+                break
+            visited.add(key)
+
+            if str(arow["state"]) != RuleState.ACTIVE.value:
+                ancestor_stale = True
+            cur_rev = arow["current_revision"]
+            sr_valid = arow["sr_valid_until"]
+            if cur_rev is None or sr_valid is None:
+                ancestor_stale = True
+            else:
+                anc_valid_until = normalize_utc(sr_valid)
+                effective_valid_until = min(effective_valid_until, anc_valid_until)
+                if int(arow["source_revision"]) != int(cur_rev):
+                    ancestor_stale = True
+
+            if arow["parent_rule_id"] is not None and arow["parent_version"] is not None:
+                expected = (str(arow["parent_rule_id"]), int(arow["parent_version"]))
+            else:
+                expected = None
+
+        if expected is not None:
+            ancestor_stale = True
+        return effective_valid_until, ancestor_stale
+
     def get_active_rule_snapshot(
         self, tenant_id: str, rule_id: str
     ) -> ActiveRuleSnapshot | None:
@@ -1431,10 +1603,17 @@ class SQLiteRepository:
             ).fetchone()
             if row is None:
                 return None
+            rule = self._row_to_rule_version(row)
+            source_rev = self._row_to_source_revision(row, prefix="sr_")
+            effective_valid_until, ancestor_stale = self._resolve_ancestor_freshness_in_tx(
+                conn, tenant_id, rule, source_rev.valid_until
+            )
             return ActiveRuleSnapshot(
-                rule=self._row_to_rule_version(row),
-                source_revision=self._row_to_source_revision(row, prefix="sr_"),
+                rule=rule,
+                source_revision=source_rev,
                 current_revision=row["current_revision"],
+                effective_valid_until=effective_valid_until,
+                ancestor_stale=ancestor_stale,
             )
 
     def list_routing_candidates_snapshot(
@@ -1469,14 +1648,23 @@ class SQLiteRepository:
                 """,
                 (tenant_id, tool, currency),
             ).fetchall()
-            return [
-                ScopedRoutingCandidate(
-                    rule=self._row_to_rule_version(row),
-                    source_revision=self._row_to_source_revision(row, prefix="sr_"),
-                    current_revision=row["current_revision"],
+            candidates: list[ScopedRoutingCandidate] = []
+            for row in rows:
+                rule = self._row_to_rule_version(row)
+                source_rev = self._row_to_source_revision(row, prefix="sr_")
+                effective_valid_until, ancestor_stale = self._resolve_ancestor_freshness_in_tx(
+                    conn, tenant_id, rule, source_rev.valid_until
                 )
-                for row in rows
-            ]
+                candidates.append(
+                    ScopedRoutingCandidate(
+                        rule=rule,
+                        source_revision=source_rev,
+                        current_revision=row["current_revision"],
+                        effective_valid_until=effective_valid_until,
+                        ancestor_stale=ancestor_stale,
+                    )
+                )
+            return candidates
 
     # ------------------------------------------------------------------
     # Event Inbox & Transactional Trace Projection
@@ -1666,6 +1854,22 @@ class SQLiteRepository:
         now: datetime,
     ) -> int:
         now_str = format_sqlite_utc(now)
+        seen_pair_ids: set[str] = set()
+        seen_case_ids: set[str] = set()
+        for pair in pairs:
+            if pair.pair_id in seen_pair_ids:
+                raise ConflictError(
+                    "PAIR_ALREADY_EXISTS",
+                    f"Duplicate pair_id {pair.pair_id!r} in cohort {cohort_id!r}",
+                )
+            seen_pair_ids.add(pair.pair_id)
+            if pair.case_id in seen_case_ids:
+                raise ConflictError(
+                    "DUPLICATE_CASE_ID",
+                    f"Duplicate case_id {pair.case_id!r} in cohort {cohort_id!r}",
+                )
+            seen_case_ids.add(pair.case_id)
+
         with self._write_tx() as conn:
             coh_row = conn.execute(
                 "SELECT status FROM eval_cohorts WHERE tenant_id = ? AND cohort_id = ?",
@@ -1712,6 +1916,12 @@ class SQLiteRepository:
                         ),
                     )
             except sqlite3.IntegrityError as exc:
+                msg = str(exc)
+                if "case_id" in msg:
+                    raise ConflictError(
+                        "DUPLICATE_CASE_ID",
+                        f"Duplicate case_id in cohort {cohort_id!r}",
+                    ) from exc
                 raise _classify_integrity_error(
                     exc,
                     conflict_code="PAIR_ALREADY_EXISTS",
@@ -1732,7 +1942,7 @@ class SQLiteRepository:
 
         with self._write_tx() as conn:
             coh_row = conn.execute(
-                "SELECT status FROM eval_cohorts WHERE tenant_id = ? AND cohort_id = ?",
+                "SELECT status, sample_count FROM eval_cohorts WHERE tenant_id = ? AND cohort_id = ?",
                 (tenant_id, cohort_id),
             ).fetchone()
             if coh_row is None:
@@ -1741,6 +1951,27 @@ class SQLiteRepository:
                 raise ConflictError(
                     "COHORT_SEALED",
                     f"Cohort {cohort_id!r} cannot be finalized from status {coh_row['status']}",
+                )
+
+            expected_count = int(coh_row["sample_count"])
+            cnt_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM mem_pairs
+                WHERE tenant_id = ?
+                  AND cohort_id = ?
+                  AND split IN ('EVAL', 'HOLDOUT')
+                """,
+                (tenant_id, cohort_id),
+            ).fetchone()
+            submitted_count = int(cnt_row["cnt"]) if cnt_row is not None else 0
+            if submitted_count != expected_count:
+                raise ConflictError(
+                    "COHORT_SAMPLE_COUNT_MISMATCH",
+                    (
+                        f"Cohort {cohort_id!r} requires exactly {expected_count} EVAL/HOLDOUT "
+                        f"cases before finalization, found {submitted_count}"
+                    ),
                 )
 
             conn.execute(

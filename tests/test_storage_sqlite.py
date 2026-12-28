@@ -783,6 +783,8 @@ class TestSQLiteStorage(unittest.TestCase):
                 "source_id": "s1",
                 "source_revision": 1,
                 "target_population": "all",
+                "sample_count": 1,
+                "min_pairs": 1,
                 "created_by": "rev-1",
                 "created_at": self.now,
             },
@@ -1005,6 +1007,8 @@ class TestSQLiteStorage(unittest.TestCase):
                 "source_id": "s-iso",
                 "source_revision": 1,
                 "target_population": "all",
+                "sample_count": 1,
+                "min_pairs": 1,
                 "created_by": "rev-1",
                 "created_at": self.now,
             },
@@ -1023,7 +1027,18 @@ class TestSQLiteStorage(unittest.TestCase):
                     with_advice_correct=False,
                     without_advice_correct=True,
                     critical_regression=True,
-                )
+                ),
+                PairRecordInput(
+                    pair_id="p-eval-ok",
+                    case_id="c-eval-ok",
+                    split="EVAL",
+                    split_group="g-eval-ok",
+                    branch_order="WITH_FIRST",
+                    inputs_equivalent=True,
+                    with_advice_correct=True,
+                    without_advice_correct=False,
+                    critical_regression=False,
+                ),
             ],
             self.now,
         )
@@ -1461,13 +1476,30 @@ class TestSQLiteStorage(unittest.TestCase):
                     "source_id": "src-1",
                     "source_revision": 1,
                     "target_population": "all",
-                    "sample_count": 10,
+                    "sample_count": 1,
                     "decision_threshold": 0.05,
                     "min_pairs": 1,
                     "created_by": "rev-1",
                     "created_at": self.now,
                     "updated_at": self.now,
                 },
+            )
+            self.repo.add_pairs(
+                "acme",
+                cid,
+                [
+                    PairRecordInput(
+                        pair_id=f"p-{cid}-1",
+                        case_id=f"c-{cid}-1",
+                        split="EVAL",
+                        split_group=f"g-{cid}-1",
+                        branch_order="WITH_FIRST",
+                        inputs_equivalent=True,
+                        with_advice_correct=True,
+                        without_advice_correct=False,
+                    )
+                ],
+                self.now,
             )
 
         job_rej = self.repo.finalize_cohort_atomic("acme", "coh-rej", self.now)

@@ -181,6 +181,8 @@ class ActiveRuleSnapshot:
     rule: RuleVersionRecord
     source_revision: SourceRevisionRecord
     current_revision: int
+    effective_valid_until: datetime | None = None
+    ancestor_stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -190,6 +192,8 @@ class ScopedRoutingCandidate:
     rule: RuleVersionRecord
     source_revision: SourceRevisionRecord
     current_revision: int
+    effective_valid_until: datetime | None = None
+    ancestor_stale: bool = False
 
 
 @dataclass(frozen=True)

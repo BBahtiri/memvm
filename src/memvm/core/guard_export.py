@@ -82,10 +82,20 @@ def export_constraint_package(
             "STALE_SOURCE",
             f"Source revision {snap.rule.source_revision} is superseded by revision {snap.current_revision}",
         )
-    if snap.source_revision.valid_until <= now:
+    if snap.ancestor_stale:
         raise ConflictError(
             "STALE_SOURCE",
-            f"Source {snap.rule.source_id!r} revision {snap.rule.source_revision} expired at {format_utc(snap.source_revision.valid_until)}",
+            f"An ancestor of rule {snap.rule.rule_id!r} v{snap.rule.version} is no longer ACTIVE or its source revision is superseded",
+        )
+    effective_valid_until = (
+        snap.effective_valid_until
+        if snap.effective_valid_until is not None
+        else snap.source_revision.valid_until
+    )
+    if effective_valid_until <= now:
+        raise ConflictError(
+            "STALE_SOURCE",
+            f"Effective validity for rule {snap.rule.rule_id!r} v{snap.rule.version} expired at {format_utc(effective_valid_until)}",
         )
 
     transitions = repo.list_rule_transitions(tenant_id, rule_id, version)
@@ -105,7 +115,7 @@ def export_constraint_package(
         "source_id": snap.rule.source_id,
         "source_revision": snap.rule.source_revision,
         "source_digest": snap.source_revision.payload_digest,
-        "valid_until": snap.source_revision.valid_until,
+        "valid_until": effective_valid_until,
         "tool": snap.rule.tool,
         "currency": snap.rule.currency,
         "operator": snap.rule.operator,

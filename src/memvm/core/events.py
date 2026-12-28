@@ -42,6 +42,7 @@ PROJECTABLE_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "tool.observed",
         "case.decided",
+        "epoch.resolved",
         "operation.reserved",
         "operation.conflict",
         "operation.rejected",
@@ -59,6 +60,7 @@ DEFAULT_PRODUCER_ALLOWLIST: dict[str, frozenset[str]] = {
     ),
     "epoch": frozenset(
         {
+            "epoch.resolved",
             "operation.reserved",
             "operation.committed",
             "operation.conflict",
@@ -97,6 +99,7 @@ DEFAULT_PRODUCER_ALLOWLIST: dict[str, frozenset[str]] = {
 _VALID_RETRIEVAL_MODES: frozenset[str] = frozenset(mode.value for mode in RetrievalMode)
 
 _DEFAULT_STATUS_BY_EVENT_TYPE: dict[str, str] = {
+    "epoch.resolved": "RESOLVED",
     "operation.reserved": "RESERVED",
     "operation.conflict": "CONFLICT",
     "operation.rejected": "REJECTED",

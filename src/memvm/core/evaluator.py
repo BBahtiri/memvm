@@ -140,6 +140,14 @@ class RuleEvaluator:
         self.clock = clock
         self.entropy_threshold = float(entropy_threshold)
 
+    @staticmethod
+    def _effective_valid_until(snap: ActiveRuleSnapshot | ScopedRoutingCandidate) -> datetime:
+        return (
+            snap.effective_valid_until
+            if snap.effective_valid_until is not None
+            else snap.source_revision.valid_until
+        )
+
     def _response_for_snapshot(
         self,
         snap: ActiveRuleSnapshot | ScopedRoutingCandidate,
@@ -156,7 +164,7 @@ class RuleEvaluator:
             rule_version=snap.rule.version,
             source_id=snap.rule.source_id,
             source_revision=snap.rule.source_revision,
-            source_valid_until=snap.source_revision.valid_until,
+            source_valid_until=self._effective_valid_until(snap),
             threshold_minor=snap.source_revision.threshold_minor,
             scope_path=snap.rule.scope_path,
             drift_probe_triggered=drift_probe_triggered,
@@ -172,8 +180,13 @@ class RuleEvaluator:
         entropy_triggered: bool,
         check_preconds: bool,
     ) -> EvaluationResponse:
-        # Step 4: Freshness check (Zero Stale Advice)
-        if snap.rule.source_revision != snap.current_revision or now >= snap.source_revision.valid_until:
+        # Step 4: Freshness check across self + explicit inheritance chain (Zero Stale Advice)
+        effective_valid_until = self._effective_valid_until(snap)
+        if (
+            snap.ancestor_stale
+            or snap.rule.source_revision != snap.current_revision
+            or now >= effective_valid_until
+        ):
             return self._response_for_snapshot(
                 snap,
                 decision=EvaluationDecision.NO_ADVICE,

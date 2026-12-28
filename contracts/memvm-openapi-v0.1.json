@@ -692,6 +692,19 @@
             ],
             "title": "Rule Id"
           },
+          "run_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
           "scope_path": {
             "default": "base",
             "title": "Scope Path",
@@ -2653,7 +2666,7 @@
   "info": {
     "description": "Executable, drift-aware, and anytime-valid experience compiler and advisory rule engine.",
     "title": "MemVM API",
-    "version": "0.1.0"
+    "version": "0.1.1"
   },
   "openapi": "3.1.1",
   "paths": {

@@ -552,6 +552,7 @@ class TransitionRecord(StrictModel):
 class EvaluationRequest(StrictModel):
     """Strictly read-only single-snapshot rule evaluation request."""
 
+    run_id: str | None = Field(default=None, min_length=1, max_length=128)
     rule_id: str | None = Field(default=None, min_length=1, max_length=128)
     tool: str
     currency: str
@@ -560,6 +561,15 @@ class EvaluationRequest(StrictModel):
     tool_schema_digest: str | None = None
     observation: dict[str, PrimitiveValue] = Field(default_factory=dict)
     belief_entropy: StrictNonNegFloat | None = None
+
+    @field_validator("run_id")
+    @classmethod
+    def _check_run_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("run_id must not be blank")
+        return value
 
     @field_validator("tool")
     @classmethod
@@ -673,6 +683,12 @@ class CohortCreateRequest(StrictModel):
     sample_count: StrictPositiveInt32 = 100
     decision_threshold: StrictLiftThresholdFloat = 0.05
     min_pairs: StrictPositiveInt32 = 20
+
+    @model_validator(mode="after")
+    def _check_min_pairs_bounds(self) -> CohortCreateRequest:
+        if self.min_pairs > self.sample_count:
+            raise ValueError("min_pairs cannot exceed sample_count")
+        return self
 
 
 class PairRecordInput(StrictModel):

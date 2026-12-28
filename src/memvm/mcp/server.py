@@ -24,6 +24,7 @@ from typing import Annotated, Any, Literal, NoReturn, TextIO
 from pydantic import Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
+from memvm import __version__
 from memvm.core.canonical import canonical_json
 from memvm.core.errors import MemVMError, NotFoundError
 from memvm.core.evaluator import RuleEvaluator
@@ -38,7 +39,7 @@ from memvm.storage.protocol import Clock, StorageRepository, bound_identifier
 from memvm.traces.store import TraceService
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-MCP_SERVER_INFO: dict[str, str] = {"name": "memvm", "version": "0.1.0"}
+MCP_SERVER_INFO: dict[str, str] = {"name": "memvm", "version": __version__}
 MCP_SERVER_CAPABILITIES: dict[str, dict[str, Any]] = {"tools": {}}
 
 _FORBIDDEN_IDENTITY_KEYS: frozenset[str] = frozenset({"tenant_id", "subject"})
@@ -154,6 +155,12 @@ _TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "inputSchema": {
             "type": "object",
             "properties": {
+                "run_id": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Optional standalone host execution correlation identifier.",
+                },
                 "rule_id": {
                     "type": ["string", "null"],
                     "minLength": 1,

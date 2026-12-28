@@ -1177,30 +1177,50 @@ class PostgresRepository:
             )
 
         with self._write_tx() as (_, cur):
-            # Unlocked peek to discover immutable parent source_id before acquiring any locks
-            parent_source_id: str | None = None
+            # Unlocked peek to discover immutable ancestor chain (rule_keys + source_ids) before locking
+            ancestor_keys: list[tuple[str, int]] = []
+            ancestor_source_ids: set[str] = set()
             if rule_input.parent_rule_id is not None:
                 assert rule_input.parent_version is not None
-                cur.execute(
-                    """
-                    SELECT source_id
-                    FROM rule_versions
-                    WHERE tenant_id = %s AND rule_id = %s AND version = %s
-                    """,
-                    (tenant_id, rule_input.parent_rule_id, rule_input.parent_version),
-                )
-                parent_peek = cur.fetchone()
-                if parent_peek is None:
-                    raise NotFoundError(
-                        "PARENT_RULE_NOT_FOUND",
-                        f"Parent rule {rule_input.parent_rule_id!r} v{rule_input.parent_version} not found",
+                visited_peek: set[tuple[str, int]] = {(rule_id, version)}
+                cur_pid: str | None = rule_input.parent_rule_id
+                cur_pver: int | None = rule_input.parent_version
+                depth = 0
+                while cur_pid is not None:
+                    assert cur_pver is not None
+                    if depth >= 64 or (cur_pid, cur_pver) in visited_peek:
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            "Ancestor rule chain is cyclic or exceeds maximum depth",
+                        )
+                    visited_peek.add((cur_pid, cur_pver))
+                    cur.execute(
+                        """
+                        SELECT source_id, parent_rule_id, parent_version
+                        FROM rule_versions
+                        WHERE tenant_id = %s AND rule_id = %s AND version = %s
+                        """,
+                        (tenant_id, cur_pid, cur_pver),
                     )
-                parent_source_id = parent_peek["source_id"]
+                    anc_peek = cur.fetchone()
+                    if anc_peek is None:
+                        if depth == 0:
+                            raise NotFoundError(
+                                "PARENT_RULE_NOT_FOUND",
+                                f"Parent rule {cur_pid!r} v{cur_pver} not found",
+                            )
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            f"Ancestor rule {cur_pid!r} v{cur_pver} does not exist",
+                        )
+                    ancestor_keys.append((cur_pid, cur_pver))
+                    ancestor_source_ids.add(anc_peek["source_id"])
+                    cur_pid = anc_peek.get("parent_rule_id")
+                    cur_pver = anc_peek.get("parent_version")
+                    depth += 1
 
             # Step 1: Lock all involved source_pointers in strictly ascending source_id order
-            source_ids = sorted(
-                {rule_input.source_id, *([parent_source_id] if parent_source_id is not None else [])}
-            )
+            source_ids = sorted({rule_input.source_id, *ancestor_source_ids})
             locked_ptrs: dict[str, int | None] = {}
             for sid in source_ids:
                 cur.execute(
@@ -1215,11 +1235,9 @@ class PostgresRepository:
                 prow = cur.fetchone()
                 locked_ptrs[sid] = None if prow is None else prow["current_revision"]
 
-            # Step 2: Lock parent rule_versions strictly AFTER source_pointers
-            parent_record: RuleVersionRecord | None = None
-            parent_source_rev: SourceRevisionRecord | None = None
-            if rule_input.parent_rule_id is not None:
-                assert rule_input.parent_version is not None
+            # Step 2: Lock all ancestor rule_versions strictly AFTER source_pointers, ascending by (rule_id, version)
+            locked_ancestors: dict[tuple[str, int], dict[str, Any] | None] = {}
+            for anc_rid, anc_ver in sorted(set(ancestor_keys)):
                 cur.execute(
                     """
                     SELECT *
@@ -1227,35 +1245,59 @@ class PostgresRepository:
                     WHERE tenant_id = %s AND rule_id = %s AND version = %s
                     FOR UPDATE
                     """,
-                    (tenant_id, rule_input.parent_rule_id, rule_input.parent_version),
+                    (tenant_id, anc_rid, anc_ver),
                 )
-                parent_row = cur.fetchone()
-                if parent_row is None:
-                    raise NotFoundError(
-                        "PARENT_RULE_NOT_FOUND",
-                        f"Parent rule {rule_input.parent_rule_id!r} v{rule_input.parent_version} not found",
+                locked_ancestors[(anc_rid, anc_ver)] = cur.fetchone()
+
+            parent_record: RuleVersionRecord | None = None
+            parent_source_rev: SourceRevisionRecord | None = None
+            if rule_input.parent_rule_id is not None:
+                assert rule_input.parent_version is not None
+                for depth, (anc_rid, anc_ver) in enumerate(ancestor_keys):
+                    anc_row = locked_ancestors.get((anc_rid, anc_ver))
+                    if anc_row is None:
+                        if depth == 0:
+                            raise NotFoundError(
+                                "PARENT_RULE_NOT_FOUND",
+                                f"Parent rule {anc_rid!r} v{anc_ver} not found",
+                            )
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            f"Ancestor rule {anc_rid!r} v{anc_ver} does not exist",
+                        )
+                    anc_record = self._row_to_rule_version(anc_row)
+                    if anc_record.state not in (RuleState.SHADOW, RuleState.ACTIVE):
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            f"Parent rule {anc_record.rule_id!r} v{anc_record.version} is {anc_record.state.value}",
+                        )
+                    anc_current_rev = locked_ptrs.get(anc_record.source_id)
+                    cur.execute(
+                        """
+                        SELECT *
+                        FROM source_revisions
+                        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                        """,
+                        (tenant_id, anc_record.source_id, anc_record.source_revision),
                     )
-                parent_record = self._row_to_rule_version(parent_row)
-                if parent_record.state not in (RuleState.SHADOW, RuleState.ACTIVE):
-                    raise ConflictError(
-                        "PARENT_RULE_UNAVAILABLE",
-                        f"Parent rule {parent_record.rule_id!r} v{parent_record.version} is {parent_record.state.value}",
-                    )
-                cur.execute(
-                    """
-                    SELECT *
-                    FROM source_revisions
-                    WHERE tenant_id = %s AND source_id = %s AND revision = %s
-                    """,
-                    (tenant_id, parent_record.source_id, parent_record.source_revision),
-                )
-                parent_sr_row = cur.fetchone()
-                if parent_sr_row is None:
-                    raise ConflictError(
-                        "PARENT_RULE_UNAVAILABLE",
-                        "Parent rule source revision is missing",
-                    )
-                parent_source_rev = self._row_to_source_revision(parent_sr_row)
+                    anc_sr_row = cur.fetchone()
+                    if anc_current_rev is None or anc_sr_row is None:
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            "Parent rule source revision is missing",
+                        )
+                    anc_source_rev = self._row_to_source_revision(anc_sr_row)
+                    if (
+                        anc_record.source_revision != anc_current_rev
+                        or anc_source_rev.valid_until <= now_utc
+                    ):
+                        raise ConflictError(
+                            "PARENT_RULE_UNAVAILABLE",
+                            f"Ancestor rule {anc_record.rule_id!r} v{anc_record.version} source is stale or expired",
+                        )
+                    if depth == 0:
+                        parent_record = anc_record
+                        parent_source_rev = anc_source_rev
 
             current_rev = locked_ptrs.get(rule_input.source_id)
             cur.execute(
@@ -1526,28 +1568,40 @@ class PostgresRepository:
 
                 parent_rule_id: str | None = cand_peek["parent_rule_id"]
                 parent_version: int | None = cand_peek["parent_version"]
-                parent_source_id: str | None = None
+                ancestor_keys: list[tuple[str, int]] = []
+                ancestor_source_ids: set[str] = set()
+                ancestor_chain_broken = False
                 if parent_rule_id is not None and parent_version is not None:
-                    cur.execute(
-                        """
-                        SELECT source_id
-                        FROM rule_versions
-                        WHERE tenant_id = %s AND rule_id = %s AND version = %s
-                        """,
-                        (tenant_id, parent_rule_id, parent_version),
-                    )
-                    p_peek = cur.fetchone()
-                    if p_peek is not None:
-                        parent_source_id = p_peek["source_id"]
+                    visited_peek: set[tuple[str, int]] = {(rule_id, version)}
+                    cur_pid: str | None = parent_rule_id
+                    cur_pver: int | None = parent_version
+                    depth = 0
+                    while cur_pid is not None and cur_pver is not None:
+                        if depth >= 64 or (cur_pid, cur_pver) in visited_peek:
+                            ancestor_chain_broken = True
+                            break
+                        visited_peek.add((cur_pid, cur_pver))
+                        cur.execute(
+                            """
+                            SELECT source_id, parent_rule_id, parent_version
+                            FROM rule_versions
+                            WHERE tenant_id = %s AND rule_id = %s AND version = %s
+                            """,
+                            (tenant_id, cur_pid, cur_pver),
+                        )
+                        p_peek = cur.fetchone()
+                        if p_peek is None:
+                            ancestor_chain_broken = True
+                            break
+                        ancestor_keys.append((cur_pid, cur_pver))
+                        ancestor_source_ids.add(p_peek["source_id"])
+                        cur_pid = p_peek.get("parent_rule_id")
+                        cur_pver = p_peek.get("parent_version")
+                        depth += 1
 
                 # Step 4: Deterministic global lock ordering:
                 # 4a) source_pointers ascending by source_id
-                source_ids = sorted(
-                    {
-                        cand_peek["source_id"],
-                        *([parent_source_id] if parent_source_id is not None else []),
-                    }
-                )
+                source_ids = sorted({cand_peek["source_id"], *ancestor_source_ids})
                 locked_ptrs: dict[str, int | None] = {}
                 for sid in source_ids:
                     cur.execute(
@@ -1563,16 +1617,7 @@ class PostgresRepository:
                     locked_ptrs[sid] = None if prow is None else prow["current_revision"]
 
                 # 4b) rule_versions ascending by (rule_id, version)
-                rule_keys: list[tuple[str, int]] = sorted(
-                    {
-                        (rule_id, version),
-                        *(
-                            [(parent_rule_id, parent_version)]
-                            if parent_rule_id is not None and parent_version is not None
-                            else []
-                        ),
-                    }
-                )
+                rule_keys: list[tuple[str, int]] = sorted({(rule_id, version), *ancestor_keys})
                 locked_rules: dict[tuple[str, int], dict[str, Any] | None] = {}
                 for r_id, r_ver in rule_keys:
                     cur.execute(
@@ -1678,45 +1723,55 @@ class PostgresRepository:
 
                     if candidate.parent_rule_id is not None:
                         assert candidate.parent_version is not None
-                        parent_row = locked_rules.get(
-                            (candidate.parent_rule_id, candidate.parent_version)
-                        )
-                        if parent_row is None:
+                        if ancestor_chain_broken or not ancestor_keys:
                             raise ConflictError(
                                 "PARENT_RULE_UNAVAILABLE",
-                                "Parent rule version does not exist",
+                                "Parent rule version does not exist or ancestor chain is broken",
                             )
-                        parent_record = self._row_to_rule_version(parent_row)
-                        if parent_record.state != RuleState.ACTIVE:
-                            raise ConflictError(
-                                "PARENT_RULE_UNAVAILABLE",
-                                f"Parent rule {parent_record.rule_id!r} v{parent_record.version} must be ACTIVE",
+                        parent_record: RuleVersionRecord | None = None
+                        parent_source_rev: SourceRevisionRecord | None = None
+                        for depth, (anc_rid, anc_ver) in enumerate(ancestor_keys):
+                            anc_row = locked_rules.get((anc_rid, anc_ver))
+                            if anc_row is None:
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    "Parent rule version does not exist",
+                                )
+                            anc_record = self._row_to_rule_version(anc_row)
+                            if anc_record.state != RuleState.ACTIVE:
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    f"Parent rule {anc_record.rule_id!r} v{anc_record.version} must be ACTIVE",
+                                )
+                            p_current_rev = locked_ptrs.get(anc_record.source_id)
+                            cur.execute(
+                                """
+                                SELECT *
+                                FROM source_revisions
+                                WHERE tenant_id = %s AND source_id = %s AND revision = %s
+                                """,
+                                (tenant_id, anc_record.source_id, anc_record.source_revision),
                             )
-                        p_current_rev = locked_ptrs.get(parent_record.source_id)
-                        cur.execute(
-                            """
-                            SELECT *
-                            FROM source_revisions
-                            WHERE tenant_id = %s AND source_id = %s AND revision = %s
-                            """,
-                            (tenant_id, parent_record.source_id, parent_record.source_revision),
-                        )
-                        p_sr = cur.fetchone()
-                        if p_current_rev is None or p_sr is None:
-                            raise ConflictError(
-                                "PARENT_RULE_UNAVAILABLE",
-                                "Parent rule source revision is missing",
-                            )
-                        parent_source_rev = self._row_to_source_revision(p_sr)
-                        if (
-                            parent_record.source_revision != p_current_rev
-                            or parent_source_rev.valid_until <= now_utc
-                        ):
-                            raise ConflictError(
-                                "PARENT_RULE_UNAVAILABLE",
-                                "Parent rule source is stale or expired",
-                            )
+                            p_sr = cur.fetchone()
+                            if p_current_rev is None or p_sr is None:
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    "Parent rule source revision is missing",
+                                )
+                            anc_source_rev = self._row_to_source_revision(p_sr)
+                            if (
+                                anc_record.source_revision != p_current_rev
+                                or anc_source_rev.valid_until <= now_utc
+                            ):
+                                raise ConflictError(
+                                    "PARENT_RULE_UNAVAILABLE",
+                                    "Parent rule source is stale or expired",
+                                )
+                            if depth == 0:
+                                parent_record = anc_record
+                                parent_source_rev = anc_source_rev
 
+                        assert parent_record is not None and parent_source_rev is not None
                         # Ruling 3: reconstruct RuleInput from locked candidate for unified validator signature
                         child_input = RuleInput(
                             source_id=candidate.source_id,
@@ -1905,6 +1960,113 @@ class PostgresRepository:
     # Strictly Read-Only Single-Snapshot Evaluation Queries
     # ------------------------------------------------------------------
 
+    def _resolve_ancestor_freshness_in_tx(
+        self,
+        cur: Any,
+        tenant_id: str,
+        rule: RuleVersionRecord,
+        own_valid_until: datetime,
+    ) -> tuple[datetime, bool]:
+        """Walk explicit parent_rule_id/parent_version chain inside the active read snapshot."""
+        if rule.parent_rule_id is None or rule.parent_version is None:
+            return own_valid_until, False
+
+        cur.execute(
+            """
+            WITH RECURSIVE chain(
+                rule_id, version, parent_rule_id, parent_version,
+                state, source_revision, current_revision, sr_valid_until, depth
+            ) AS (
+                SELECT
+                    rv.rule_id,
+                    rv.version,
+                    rv.parent_rule_id,
+                    rv.parent_version,
+                    rv.state,
+                    rv.source_revision,
+                    sp.current_revision,
+                    sr.valid_until AS sr_valid_until,
+                    1 AS depth
+                FROM rule_versions rv
+                LEFT JOIN source_pointers sp
+                  ON sp.tenant_id = rv.tenant_id
+                 AND sp.source_id = rv.source_id
+                LEFT JOIN source_revisions sr
+                  ON sr.tenant_id = rv.tenant_id
+                 AND sr.source_id = rv.source_id
+                 AND sr.revision = rv.source_revision
+                WHERE rv.tenant_id = %s
+                  AND rv.rule_id = %s
+                  AND rv.version = %s
+                UNION ALL
+                SELECT
+                    p.rule_id,
+                    p.version,
+                    p.parent_rule_id,
+                    p.parent_version,
+                    p.state,
+                    p.source_revision,
+                    sp.current_revision,
+                    sr.valid_until AS sr_valid_until,
+                    c.depth + 1 AS depth
+                FROM chain c
+                JOIN rule_versions p
+                  ON p.tenant_id = %s
+                 AND p.rule_id = c.parent_rule_id
+                 AND p.version = c.parent_version
+                LEFT JOIN source_pointers sp
+                  ON sp.tenant_id = p.tenant_id
+                 AND sp.source_id = p.source_id
+                LEFT JOIN source_revisions sr
+                  ON sr.tenant_id = p.tenant_id
+                 AND sr.source_id = p.source_id
+                 AND sr.revision = p.source_revision
+                WHERE c.parent_rule_id IS NOT NULL
+                  AND c.parent_version IS NOT NULL
+                  AND c.depth < 64
+            )
+            SELECT * FROM chain ORDER BY depth ASC
+            """,
+            (tenant_id, rule.parent_rule_id, rule.parent_version, tenant_id),
+        )
+        rows = cur.fetchall()
+
+        effective_valid_until = own_valid_until
+        visited: set[tuple[str, int]] = {(rule.rule_id, rule.version)}
+        expected: tuple[str, int] | None = (rule.parent_rule_id, rule.parent_version)
+        ancestor_stale = False
+
+        if not rows:
+            return effective_valid_until, True
+
+        for arow in rows:
+            key = (str(arow["rule_id"]), int(arow["version"]))
+            if expected is None or key != expected or key in visited:
+                ancestor_stale = True
+                break
+            visited.add(key)
+
+            if str(arow["state"]) != RuleState.ACTIVE.value:
+                ancestor_stale = True
+            cur_rev = arow["current_revision"]
+            sr_valid = arow["sr_valid_until"]
+            if cur_rev is None or sr_valid is None:
+                ancestor_stale = True
+            else:
+                anc_valid_until = normalize_utc(sr_valid)
+                effective_valid_until = min(effective_valid_until, anc_valid_until)
+                if int(arow["source_revision"]) != int(cur_rev):
+                    ancestor_stale = True
+
+            if arow["parent_rule_id"] is not None and arow["parent_version"] is not None:
+                expected = (str(arow["parent_rule_id"]), int(arow["parent_version"]))
+            else:
+                expected = None
+
+        if expected is not None:
+            ancestor_stale = True
+        return effective_valid_until, ancestor_stale
+
     def get_active_rule_snapshot(
         self, tenant_id: str, rule_id: str
     ) -> ActiveRuleSnapshot | None:
@@ -1939,10 +2101,17 @@ class PostgresRepository:
             row = cur.fetchone()
             if row is None:
                 return None
+            rule = self._row_to_rule_version(row)
+            source_rev = self._row_to_source_revision(row, prefix="sr_")
+            effective_valid_until, ancestor_stale = self._resolve_ancestor_freshness_in_tx(
+                cur, tenant_id, rule, source_rev.valid_until
+            )
             return ActiveRuleSnapshot(
-                rule=self._row_to_rule_version(row),
-                source_revision=self._row_to_source_revision(row, prefix="sr_"),
+                rule=rule,
+                source_revision=source_rev,
                 current_revision=row["current_revision"],
+                effective_valid_until=effective_valid_until,
+                ancestor_stale=ancestor_stale,
             )
 
     def list_routing_candidates_snapshot(
@@ -1977,14 +2146,23 @@ class PostgresRepository:
                 """,
                 (tenant_id, tool, currency),
             )
-            return [
-                ScopedRoutingCandidate(
-                    rule=self._row_to_rule_version(row),
-                    source_revision=self._row_to_source_revision(row, prefix="sr_"),
-                    current_revision=row["current_revision"],
+            candidates: list[ScopedRoutingCandidate] = []
+            for row in cur.fetchall():
+                rule = self._row_to_rule_version(row)
+                source_rev = self._row_to_source_revision(row, prefix="sr_")
+                effective_valid_until, ancestor_stale = self._resolve_ancestor_freshness_in_tx(
+                    cur, tenant_id, rule, source_rev.valid_until
                 )
-                for row in cur.fetchall()
-            ]
+                candidates.append(
+                    ScopedRoutingCandidate(
+                        rule=rule,
+                        source_revision=source_rev,
+                        current_revision=row["current_revision"],
+                        effective_valid_until=effective_valid_until,
+                        ancestor_stale=ancestor_stale,
+                    )
+                )
+            return candidates
 
     # ------------------------------------------------------------------
     # Event Inbox & Transactional Trace Projection
@@ -2216,6 +2394,22 @@ class PostgresRepository:
         now: datetime,
     ) -> int:
         now_utc = normalize_utc(now)
+        seen_pair_ids: set[str] = set()
+        seen_case_ids: set[str] = set()
+        for pair in pairs:
+            if pair.pair_id in seen_pair_ids:
+                raise ConflictError(
+                    "PAIR_ALREADY_EXISTS",
+                    f"Duplicate pair_id {pair.pair_id!r} in cohort {cohort_id!r}",
+                )
+            seen_pair_ids.add(pair.pair_id)
+            if pair.case_id in seen_case_ids:
+                raise ConflictError(
+                    "DUPLICATE_CASE_ID",
+                    f"Duplicate case_id {pair.case_id!r} in cohort {cohort_id!r}",
+                )
+            seen_case_ids.add(pair.case_id)
+
         with self._write_tx() as (_, cur):
             cur.execute(
                 """
@@ -2290,6 +2484,24 @@ class PostgresRepository:
                     conflict_message=f"Duplicate pair_id in cohort {cohort_id!r}",
                     validation_code="INVALID_PAIR_RECORD",
                     validation_message=f"Invalid pair record for cohort {cohort_id!r}",
+                    constraint_conflicts={
+                        "uq_mem_pairs_cohort_case": (
+                            "DUPLICATE_CASE_ID",
+                            f"Duplicate case_id in cohort {cohort_id!r}",
+                        ),
+                        "case_id": (
+                            "DUPLICATE_CASE_ID",
+                            f"Duplicate case_id in cohort {cohort_id!r}",
+                        ),
+                        "mem_pairs_pkey": (
+                            "PAIR_ALREADY_EXISTS",
+                            f"Duplicate pair_id in cohort {cohort_id!r}",
+                        ),
+                        "pair_id": (
+                            "PAIR_ALREADY_EXISTS",
+                            f"Duplicate pair_id in cohort {cohort_id!r}",
+                        ),
+                    },
                 ) from exc
 
             return len(pairs)
@@ -2304,7 +2516,7 @@ class PostgresRepository:
         with self._write_tx() as (_, cur):
             cur.execute(
                 """
-                SELECT status
+                SELECT status, sample_count
                 FROM eval_cohorts
                 WHERE tenant_id = %s AND cohort_id = %s
                 FOR UPDATE
@@ -2318,6 +2530,28 @@ class PostgresRepository:
                 raise ConflictError(
                     "COHORT_SEALED",
                     f"Cohort {cohort_id!r} cannot be finalized from status {coh_row['status']}",
+                )
+
+            expected_count = int(coh_row["sample_count"])
+            cur.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM mem_pairs
+                WHERE tenant_id = %s
+                  AND cohort_id = %s
+                  AND split IN ('EVAL', 'HOLDOUT')
+                """,
+                (tenant_id, cohort_id),
+            )
+            cnt_row = cur.fetchone()
+            submitted_count = int(cnt_row["cnt"]) if cnt_row is not None else 0
+            if submitted_count != expected_count:
+                raise ConflictError(
+                    "COHORT_SAMPLE_COUNT_MISMATCH",
+                    (
+                        f"Cohort {cohort_id!r} requires exactly {expected_count} EVAL/HOLDOUT "
+                        f"cases before finalization, found {submitted_count}"
+                    ),
                 )
 
             cur.execute(
