@@ -1525,6 +1525,268 @@ class TestCliAndMcp(unittest.TestCase):
             finally:
                 repo_check.close()
 
+    def test_cli_eval_run_prevalidates_without_orphaning_and_run_id_parity(self) -> None:
+        from memvm.cli.main import cli
+        from memvm.mcp.server import MCPStdioServer
+
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = tmp / "cli_v011.db"
+            cohort_file = tmp / "coh.json"
+            cohort_file.write_text(
+                json.dumps(
+                    {
+                        "cohort_id": "coh-atomic-cli",
+                        "rule_id": "r-cli",
+                        "candidate_version": 1,
+                        "use_case": "refund-review",
+                        "model_revision": "m1",
+                        "tool_set": ["refund.reserve"],
+                        "source_id": "s-cli",
+                        "source_revision": 1,
+                        "target_population": "all",
+                        "sample_count": 2,
+                        "decision_threshold": 0.05,
+                        "min_pairs": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1) Duplicate case_id fails cleanly WITHOUT committing an orphaned FROZEN cohort
+            dup_pairs_file = tmp / "dup_pairs.jsonl"
+            dup_pairs_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "pair_id": "p-1",
+                                "case_id": "case-same",
+                                "split": "EVAL",
+                                "split_group": "g-1",
+                                "branch_order": "WITH_FIRST",
+                                "inputs_equivalent": True,
+                                "with_advice_correct": True,
+                                "without_advice_correct": False,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "pair_id": "p-2",
+                                "case_id": "case-same",
+                                "split": "EVAL",
+                                "split_group": "g-1",
+                                "branch_order": "WITHOUT_FIRST",
+                                "inputs_equivalent": True,
+                                "with_advice_correct": True,
+                                "without_advice_correct": False,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_dup = runner.invoke(
+                cli,
+                [
+                    "--db",
+                    str(db_path),
+                    "eval",
+                    "run",
+                    str(cohort_file),
+                    str(dup_pairs_file),
+                    "--tenant",
+                    "acme",
+                    "--json",
+                ],
+            )
+            self.assertNotEqual(res_dup.exit_code, 0)
+            self.assertIn("DUPLICATE_CASE_ID", res_dup.output)
+
+            # 2) Under-filled pairs_file also fails cleanly WITHOUT committing an orphaned FROZEN cohort
+            short_pairs_file = tmp / "short_pairs.jsonl"
+            short_pairs_file.write_text(
+                json.dumps(
+                    {
+                        "pair_id": "p-1",
+                        "case_id": "case-1",
+                        "split": "EVAL",
+                        "split_group": "g-1",
+                        "branch_order": "WITH_FIRST",
+                        "inputs_equivalent": True,
+                        "with_advice_correct": True,
+                        "without_advice_correct": False,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_short = runner.invoke(
+                cli,
+                [
+                    "--db",
+                    str(db_path),
+                    "eval",
+                    "run",
+                    str(cohort_file),
+                    str(short_pairs_file),
+                    "--tenant",
+                    "acme",
+                    "--json",
+                ],
+            )
+            self.assertNotEqual(res_short.exit_code, 0)
+            self.assertIn("COHORT_SAMPLE_COUNT_MISMATCH", res_short.output)
+
+            # 3) Fixing pairs_file and re-running with the SAME cohort_id succeeds cleanly!
+            good_pairs_file = tmp / "good_pairs.jsonl"
+            good_pairs_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "pair_id": "p-1",
+                                "case_id": "case-1",
+                                "split": "EVAL",
+                                "split_group": "g-1",
+                                "branch_order": "WITH_FIRST",
+                                "inputs_equivalent": True,
+                                "with_advice_correct": True,
+                                "without_advice_correct": False,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "pair_id": "p-2",
+                                "case_id": "case-2",
+                                "split": "HOLDOUT",
+                                "split_group": "g-2",
+                                "branch_order": "WITHOUT_FIRST",
+                                "inputs_equivalent": True,
+                                "with_advice_correct": True,
+                                "without_advice_correct": False,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_ok = runner.invoke(
+                cli,
+                [
+                    "--db",
+                    str(db_path),
+                    "eval",
+                    "run",
+                    str(cohort_file),
+                    str(good_pairs_file),
+                    "--tenant",
+                    "acme",
+                    "--json",
+                ],
+            )
+            self.assertEqual(res_ok.exit_code, 0, msg=res_ok.output)
+            self.assertEqual(json.loads(res_ok.stdout)["status"], "COMPLETED")
+
+            # 4) CLI rule eval --run-id and MCP memvm.evaluate run_id parity
+            res_cli_eval = runner.invoke(
+                cli,
+                [
+                    "--db",
+                    str(db_path),
+                    "rule",
+                    "eval",
+                    "--run-id",
+                    "run-cli-1",
+                    "--tool",
+                    "refund.reserve",
+                    "--currency",
+                    "USD",
+                    "--amount-minor",
+                    "7000",
+                    "--tenant",
+                    "acme",
+                    "--json",
+                ],
+            )
+            self.assertEqual(res_cli_eval.exit_code, 0, msg=res_cli_eval.output)
+            self.assertEqual(json.loads(res_cli_eval.stdout)["reason"], "NO_ACTIVE")
+
+            repo_mcp = SQLiteRepository(db_path)
+            try:
+                srv = MCPStdioServer(
+                    repo=repo_mcp,
+                    clock=SystemClock(),
+                    tenant_id="acme",
+                    subject="mcp-agent",
+                )
+                srv.handle_line(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+                        }
+                    )
+                )
+                srv.handle_line(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                tools_raw = srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+                assert tools_raw is not None
+                tools_resp = json.loads(tools_raw)
+                eval_tool = next(t for t in tools_resp["result"]["tools"] if t["name"] == "memvm.evaluate")
+                self.assertIn("run_id", eval_tool["inputSchema"]["properties"])
+
+                call_ok_raw = srv.handle_line(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "memvm.evaluate",
+                                "arguments": {
+                                    "run_id": "run-mcp-1",
+                                    "tool": "refund.reserve",
+                                    "currency": "USD",
+                                    "amount_minor": 7000,
+                                },
+                            },
+                        }
+                    )
+                )
+                assert call_ok_raw is not None
+                call_ok = json.loads(call_ok_raw)
+                self.assertFalse(call_ok["result"]["isError"])
+                self.assertEqual(call_ok["result"]["structuredContent"]["reason"], "NO_ACTIVE")
+
+                call_blank_raw = srv.handle_line(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "memvm.evaluate",
+                                "arguments": {
+                                    "run_id": "   ",
+                                    "tool": "refund.reserve",
+                                    "currency": "USD",
+                                    "amount_minor": 7000,
+                                },
+                            },
+                        }
+                    )
+                )
+                assert call_blank_raw is not None
+                call_blank = json.loads(call_blank_raw)
+                self.assertTrue(call_blank["result"]["isError"])
+            finally:
+                repo_mcp.close()
+
 
 if __name__ == "__main__":
     unittest.main()

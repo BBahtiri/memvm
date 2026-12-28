@@ -2128,6 +2128,78 @@ class TestPostgresStorageContract(unittest.TestCase):
         self.assertTrue(cands[0].ancestor_stale)
         self.assertEqual(cands[0].effective_valid_until, exp_parent)
 
+        # Multi-hop grandparent (r-a, src-a) -> parent (r-m, src-m) -> child (r-z, src-z)
+        # compile_rule_atomic locks source_pointers ascending [src-a, src-m, src-z] before
+        # locking ancestor rule_versions ascending [(r-a, 1), (r-m, 1)]
+        gp_row = _make_rule_row(
+            rule_id="r-a",
+            version=1,
+            source_id="src-a",
+            state="ACTIVE",
+            was_activated=True,
+            scope_path="base",
+            now=self.now,
+        )
+        mid_row = _make_rule_row(
+            rule_id="r-m",
+            version=1,
+            source_id="src-m",
+            state="ACTIVE",
+            was_activated=True,
+            scope_path="base/tool:refund.reserve",
+            parent_rule_id="r-a",
+            parent_version=1,
+            now=self.now,
+        )
+        gp_sr = _make_source_rev_row(source_id="src-a", revision=1, threshold_minor=5000, now=self.now)
+        mid_sr = _make_source_rev_row(source_id="src-m", revision=1, threshold_minor=3000, now=self.now)
+        leaf_sr = _make_source_rev_row(source_id="src-z", revision=1, threshold_minor=2000, now=self.now)
+        conn_2hop = RecordingConnection(
+            responses=[
+                _QueuedResponse(rows=[{"source_id": "src-m", "parent_rule_id": "r-a", "parent_version": 1}]),
+                _QueuedResponse(rows=[{"source_id": "src-a", "parent_rule_id": None, "parent_version": None}]),
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock src-a
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock src-m
+                _QueuedResponse(rows=[{"current_revision": 1}]),  # lock src-z
+                _QueuedResponse(rows=[gp_row]),  # lock (r-a, 1)
+                _QueuedResponse(rows=[mid_row]),  # lock (r-m, 1)
+                _QueuedResponse(rows=[mid_sr]),  # depth 0 ancestor sr (r-m)
+                _QueuedResponse(rows=[gp_sr]),  # depth 1 ancestor sr (r-a)
+                _QueuedResponse(rows=[leaf_sr]),  # leaf sr (src-z)
+                _QueuedResponse(rows=[]),  # existing check
+                _QueuedResponse(rowcount=1),  # INSERT
+            ]
+        )
+        repo_2hop = PostgresRepository(connection_factory=lambda: conn_2hop)
+        ri_2hop = RuleInput(
+            source_id="src-z",
+            source_revision=1,
+            tool="refund.reserve",
+            currency="USD",
+            operator="GTE",
+            scope_path="base/tool:refund.reserve/workflow:vip",
+            parent_rule_id="r-m",
+            parent_version=1,
+        )
+        rec_2hop, created_2hop = repo_2hop.compile_rule_atomic(
+            "acme", "r-z", 1, ri_2hop, "pub-1", self.now, _noop_inherit
+        )
+        self.assertTrue(created_2hop)
+        self.assertEqual(rec_2hop.state, RuleState.SHADOW)
+        p_locks = [
+            (i, params)
+            for i, (sql, params) in enumerate(conn_2hop.executed)
+            if "FROM source_pointers" in sql and "FOR UPDATE" in sql
+        ]
+        r_locks = [
+            (i, params)
+            for i, (sql, params) in enumerate(conn_2hop.executed)
+            if "FROM rule_versions" in sql and "FOR UPDATE" in sql
+        ]
+        self.assertEqual([p[1][1] for p in p_locks], ["src-a", "src-m", "src-z"])
+        self.assertEqual([(p[1][1], p[1][2]) for p in r_locks], [("r-a", 1), ("r-m", 1)])
+        self.assertLess(p_locks[-1][0], r_locks[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

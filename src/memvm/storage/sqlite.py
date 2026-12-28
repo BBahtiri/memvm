@@ -1854,22 +1854,6 @@ class SQLiteRepository:
         now: datetime,
     ) -> int:
         now_str = format_sqlite_utc(now)
-        seen_pair_ids: set[str] = set()
-        seen_case_ids: set[str] = set()
-        for pair in pairs:
-            if pair.pair_id in seen_pair_ids:
-                raise ConflictError(
-                    "PAIR_ALREADY_EXISTS",
-                    f"Duplicate pair_id {pair.pair_id!r} in cohort {cohort_id!r}",
-                )
-            seen_pair_ids.add(pair.pair_id)
-            if pair.case_id in seen_case_ids:
-                raise ConflictError(
-                    "DUPLICATE_CASE_ID",
-                    f"Duplicate case_id {pair.case_id!r} in cohort {cohort_id!r}",
-                )
-            seen_case_ids.add(pair.case_id)
-
         with self._write_tx() as conn:
             coh_row = conn.execute(
                 "SELECT status FROM eval_cohorts WHERE tenant_id = ? AND cohort_id = ?",
@@ -1882,6 +1866,22 @@ class SQLiteRepository:
                     "COHORT_SEALED",
                     f"Cohort {cohort_id!r} has status {coh_row['status']} and cannot accept new pairs",
                 )
+
+            seen_pair_ids: set[str] = set()
+            seen_case_ids: set[str] = set()
+            for pair in pairs:
+                if pair.pair_id in seen_pair_ids:
+                    raise ConflictError(
+                        "PAIR_ALREADY_EXISTS",
+                        f"Duplicate pair_id {pair.pair_id!r} in cohort {cohort_id!r}",
+                    )
+                seen_pair_ids.add(pair.pair_id)
+                if pair.case_id in seen_case_ids:
+                    raise ConflictError(
+                        "DUPLICATE_CASE_ID",
+                        f"Duplicate case_id {pair.case_id!r} in cohort {cohort_id!r}",
+                    )
+                seen_case_ids.add(pair.case_id)
 
             try:
                 for pair in pairs:
@@ -1917,7 +1917,12 @@ class SQLiteRepository:
                     )
             except sqlite3.IntegrityError as exc:
                 msg = str(exc)
-                if "case_id" in msg:
+                err_code = getattr(exc, "sqlite_errorcode", None)
+                is_unique_violation = (
+                    err_code == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+                    or "UNIQUE constraint failed" in msg
+                )
+                if is_unique_violation and "case_id" in msg:
                     raise ConflictError(
                         "DUPLICATE_CASE_ID",
                         f"Duplicate case_id in cohort {cohort_id!r}",

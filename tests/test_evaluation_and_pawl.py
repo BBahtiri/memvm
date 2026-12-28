@@ -1553,6 +1553,47 @@ class TestEvaluationAndPawl(unittest.TestCase):
         self.assertEqual(scored["excluded_pairs"], 3)
         self.assertEqual(scored["recommendation"], "UNDERPOWERED_SHADOW")
 
+        # 7) Whitespace-padded and blank case_id rejected at model and score_cohort layers
+        for bad_case in ("   ", " case-1", "case-1 ", "\tcase-1\n"):
+            with self.subTest(bad_case_id=bad_case):
+                with self.assertRaises(PydanticValidationError):
+                    PairRecordInput(
+                        pair_id="p-ws",
+                        case_id=bad_case,
+                        split="EVAL",
+                        split_group="g-ws",
+                        branch_order="WITH_FIRST",
+                        inputs_equivalent=True,
+                        with_advice_correct=True,
+                        without_advice_correct=False,
+                    )
+                raw_dict_pair = {
+                    "pair_id": "p-ws-dict",
+                    "case_id": bad_case,
+                    "split": "EVAL",
+                    "split_group": "g-ws",
+                    "branch_order": "WITH_FIRST",
+                    "inputs_equivalent": True,
+                    "with_advice_correct": True,
+                    "without_advice_correct": False,
+                    "critical_regression": False,
+                    "exclusion_reason": None,
+                    "extra_reviews": 0,
+                    "cost_delta_minor": 0,
+                    "latency_delta_ms": 0,
+                }
+                with self.assertRaises(ValidationError) as ctx_ws:
+                    score_cohort([raw_dict_pair], decision_threshold=0.05, min_pairs=1)
+                self.assertEqual(ctx_ws.exception.code, "INVALID_PAIR_RECORD")
+
+        # 8) add_pairs checks cohort existence (404) and SEALED status (409 COHORT_SEALED) before batch dupes
+        with self.assertRaises(NotFoundError) as ctx_404:
+            self.repo.add_pairs(self.tenant_id, "missing-cohort", dup_pairs[:2], now)
+        self.assertEqual(ctx_404.exception.code, "COHORT_NOT_FOUND")
+        with self.assertRaises(ConflictError) as ctx_sealed:
+            self.repo.add_pairs(self.tenant_id, "coh-exact-5", dup_pairs[:2], now)
+        self.assertEqual(ctx_sealed.exception.code, "COHORT_SEALED")
+
 
 if __name__ == "__main__":
     unittest.main()

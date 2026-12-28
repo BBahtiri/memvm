@@ -172,8 +172,11 @@ def score_cohort(
 
     for pair in pair_list:
         raw_case_id = _get_field(pair, "case_id")
-        if type(raw_case_id) is not str or not raw_case_id.strip():
-            raise ValidationError("INVALID_PAIR_RECORD", "case_id must be a non-empty string")
+        if type(raw_case_id) is not str or not raw_case_id.strip() or raw_case_id != raw_case_id.strip():
+            raise ValidationError(
+                "INVALID_PAIR_RECORD",
+                "case_id must be a non-empty string without leading/trailing whitespace",
+            )
         if raw_case_id in seen_case_ids:
             raise ValidationError(
                 "DUPLICATE_CASE_ID",

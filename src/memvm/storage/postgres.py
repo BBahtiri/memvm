@@ -2394,22 +2394,6 @@ class PostgresRepository:
         now: datetime,
     ) -> int:
         now_utc = normalize_utc(now)
-        seen_pair_ids: set[str] = set()
-        seen_case_ids: set[str] = set()
-        for pair in pairs:
-            if pair.pair_id in seen_pair_ids:
-                raise ConflictError(
-                    "PAIR_ALREADY_EXISTS",
-                    f"Duplicate pair_id {pair.pair_id!r} in cohort {cohort_id!r}",
-                )
-            seen_pair_ids.add(pair.pair_id)
-            if pair.case_id in seen_case_ids:
-                raise ConflictError(
-                    "DUPLICATE_CASE_ID",
-                    f"Duplicate case_id {pair.case_id!r} in cohort {cohort_id!r}",
-                )
-            seen_case_ids.add(pair.case_id)
-
         with self._write_tx() as (_, cur):
             cur.execute(
                 """
@@ -2428,6 +2412,22 @@ class PostgresRepository:
                     "COHORT_SEALED",
                     f"Cohort {cohort_id!r} has status {coh_row['status']} and cannot accept new pairs",
                 )
+
+            seen_pair_ids: set[str] = set()
+            seen_case_ids: set[str] = set()
+            for pair in pairs:
+                if pair.pair_id in seen_pair_ids:
+                    raise ConflictError(
+                        "PAIR_ALREADY_EXISTS",
+                        f"Duplicate pair_id {pair.pair_id!r} in cohort {cohort_id!r}",
+                    )
+                seen_pair_ids.add(pair.pair_id)
+                if pair.case_id in seen_case_ids:
+                    raise ConflictError(
+                        "DUPLICATE_CASE_ID",
+                        f"Duplicate case_id {pair.case_id!r} in cohort {cohort_id!r}",
+                    )
+                seen_case_ids.add(pair.case_id)
 
             try:
                 for pair in pairs:

@@ -35,6 +35,7 @@ from memvm.core.models import (
     EvaluationRequest,
     JobStatus,
     PairRecordInput,
+    PairSplit,
     PawlExperimentCreateRequest,
     PawlTrialInput,
     RawTraceRecord,
@@ -669,6 +670,7 @@ def cmd_rule_transition(
 
 
 @rule_group.command("eval")
+@click.option("--run-id", default=None, help="Optional standalone host execution correlation identifier.")
 @click.option("--rule-id", default=None, help="Optional explicit rule identifier for direct mode.")
 @click.option("--tool", required=True, help="Dotted lowercase tool identifier.")
 @click.option("--currency", required=True, help="3-letter uppercase ISO-4217 currency code.")
@@ -696,6 +698,7 @@ def cmd_rule_transition(
 @click.pass_context
 def cmd_rule_eval(
     ctx: click.Context,
+    run_id: str | None,
     rule_id: str | None,
     tool: str,
     currency: str,
@@ -721,6 +724,7 @@ def cmd_rule_eval(
             observation = parsed_obs
 
         req = EvaluationRequest(
+            run_id=run_id,
             rule_id=rule_id,
             tool=tool,
             currency=currency,
@@ -844,6 +848,33 @@ def cmd_eval_run(
 
         raw_pairs = _load_jsonl_objects(pairs_file)
         pairs = [PairRecordInput.model_validate(item) for item in raw_pairs]
+
+        seen_pair_ids: set[str] = set()
+        seen_case_ids: set[str] = set()
+        eval_holdout_count = 0
+        for pair in pairs:
+            if pair.pair_id in seen_pair_ids:
+                raise ConflictError(
+                    "PAIR_ALREADY_EXISTS",
+                    f"Duplicate pair_id {pair.pair_id!r} in cohort {cohort_req.cohort_id!r}",
+                )
+            seen_pair_ids.add(pair.pair_id)
+            if pair.case_id in seen_case_ids:
+                raise ConflictError(
+                    "DUPLICATE_CASE_ID",
+                    f"Duplicate case_id {pair.case_id!r} in cohort {cohort_req.cohort_id!r}",
+                )
+            seen_case_ids.add(pair.case_id)
+            if pair.split in (PairSplit.EVAL, PairSplit.HOLDOUT):
+                eval_holdout_count += 1
+        if eval_holdout_count != cohort_req.sample_count:
+            raise ConflictError(
+                "COHORT_SAMPLE_COUNT_MISMATCH",
+                (
+                    f"Cohort {cohort_req.cohort_id!r} requires exactly {cohort_req.sample_count} "
+                    f"EVAL/HOLDOUT cases before finalization, found {eval_holdout_count}"
+                ),
+            )
 
         clock = SystemClock()
         with _repo_context(_get_db(ctx)) as repo:

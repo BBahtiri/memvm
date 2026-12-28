@@ -709,6 +709,13 @@ class PairRecordInput(StrictModel):
     latency_delta_ms: StrictInt32 = 0
     oracle_type: OracleType = OracleType.FIXED_EXPECTED
 
+    @field_validator("case_id")
+    @classmethod
+    def _check_case_id(cls, value: str) -> str:
+        if not value.strip() or value != value.strip():
+            raise ValueError("case_id must not be blank or have leading/trailing whitespace")
+        return value
+
 
 # ---------------------------------------------------------------------------
 # PAWL Experiments, Trials & Certificates
